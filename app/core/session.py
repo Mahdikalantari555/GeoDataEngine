@@ -19,7 +19,14 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from . import catalog, indices, presets
-from .config import SENTINEL2, SENTINEL_ONLY_INDICES, AppConfig, ConfigStore
+from .config import (
+    HLS_L30,
+    HLS_S30,
+    SENTINEL2,
+    SENTINEL_ONLY_INDICES,
+    AppConfig,
+    ConfigStore,
+)
 from .indices import SceneIndexError
 from .layout import ensure_layout, list_products, list_scene_dirs
 from .roi import ROI, ROIError, load_roi
@@ -60,6 +67,7 @@ class EngineBridge(Protocol):
         max_cloud_cover: float,
         min_coverage_ratio: float,
         sort_by: str,
+        mask_clouds: bool = False,
         emit: Emit = _noop_emit,
     ) -> list[dict[str, Any]]: ...
 
@@ -102,20 +110,28 @@ class LiveEngineBridge:
         max_cloud_cover: float,
         min_coverage_ratio: float,
         sort_by: str,
+        mask_clouds: bool = False,
         emit: Emit = _noop_emit,
     ) -> list[dict[str, Any]]:
         fetcher = self._fetcher(satellite, max_cloud_cover)
         if not selected_ids:
             return []
+        kwargs: dict[str, Any] = {
+            "min_cloud_cover": 0.0,
+            "sort_by": sort_by,
+            "min_coverage_ratio": min_coverage_ratio,
+            "selected_ids": selected_ids,
+        }
+        # Only HLS supports the opt-in mask flag; Landsat/Sentinel signatures
+        # intentionally stay unchanged.
+        if satellite in (HLS_L30, HLS_S30):
+            kwargs["mask_clouds"] = bool(mask_clouds)
         try:
             results = fetcher.fetch_scenes(
                 roi.geometry,
                 date_range,
                 str(output_dir),
-                min_cloud_cover=0.0,
-                sort_by=sort_by,
-                min_coverage_ratio=min_coverage_ratio,
-                selected_ids=selected_ids,
+                **kwargs,
             )
         except Exception as exc:
             raise catalog.CatalogError(f"Download failed: {exc}") from exc
@@ -327,6 +343,7 @@ class Session:
             max_cloud_cover=self.config.cloud_threshold,
             min_coverage_ratio=self.config.min_coverage_ratio,
             sort_by=self.config.sort_by,
+            mask_clouds=self.config.mask_clouds,
             emit=emit,
         )
 

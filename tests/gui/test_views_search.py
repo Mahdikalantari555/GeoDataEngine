@@ -43,6 +43,9 @@ class TestWindowConstruction:
     def test_satellite_choices(self, app):
         assert list(app.satellite_box.values) == list(SATELLITES)
 
+    def test_hls_satellites_are_offered(self, app):
+        assert {"hls-l30", "hls-s30"} <= set(app.satellite_box.values)
+
     def test_sort_choices(self, app):
         assert list(app.sort_box.values) == list(SORT_OPTIONS)
 

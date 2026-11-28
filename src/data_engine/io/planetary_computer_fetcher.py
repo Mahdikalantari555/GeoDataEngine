@@ -10,6 +10,7 @@ import logging
 import os
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import rasterio
@@ -27,6 +28,13 @@ from tenacity import (
     wait_exponential,
 )
 
+from .compression import (
+    CompressionSettings,
+    create_geotiff,
+    normalize_output_format,
+    normalize_profile,
+    write_zarr_scene,
+)
 from .errors import (
     AuthenticationError,
     DownloadError,
@@ -129,6 +137,48 @@ SENTINEL_BAND_MAPPING = {
 # Required bands for Sentinel-2 METRIC processing
 SENTINEL_REQUIRED_BANDS = ['blue', 'green', 'red', 'nir08', 'swir16', 'swir22', 'qa60', 'scl']
 
+# --- HLS v2.0 (L30 / S30) -------------------------------------------------
+#: HLS surface-reflectance scale. HLS v2.0 COGs are int16 with no
+#: ``raster:bands`` scale in STAC; the provider scale is 0.0001.
+HLS_SR_SCALE = 0.0001
+
+#: Source nodata in the HLS reflectance/thermal COGs.  It must be converted to
+#: NaN *before* applying ``HLS_SR_SCALE`` (otherwise -9999 becomes -0.9999).
+HLS_NODATA = -9999
+
+#: HLS Fmask is a uint8 bit field; all eight bits set is the nodata marker.
+HLS_FMASK_NODATA = 255
+
+#: Internal band name -> HLS L30 asset key.
+HLS_L30_BAND_MAPPING = {
+    'blue': 'B02',
+    'green': 'B03',
+    'red': 'B04',
+    'nir08': 'B05',
+    'swir16': 'B06',
+    'swir22': 'B07',
+    'lwir11': 'B10',
+    'fmask': 'Fmask',
+}
+
+#: Internal band name -> HLS S30 asset key (no thermal band on Sentinel-2).
+HLS_S30_BAND_MAPPING = {
+    'blue': 'B02',
+    'green': 'B03',
+    'red': 'B04',
+    'nir08': 'B08',
+    'swir16': 'B11',
+    'swir22': 'B12',
+    'fmask': 'Fmask',
+}
+
+#: Default internal bands for HLS.  S30 drops ``lwir11``; see
+#: :data:`HLS_S30_REQUIRED_BANDS`.
+HLS_REQUIRED_BANDS = [
+    'blue', 'green', 'red', 'nir08', 'swir16', 'swir22', 'lwir11', 'fmask',
+]
+HLS_S30_REQUIRED_BANDS = [band for band in HLS_REQUIRED_BANDS if band != 'lwir11']
+
 
 class PlanetaryComputerLandsatFetcher:
     """Fetcher for Landsat scenes from Microsoft Planetary Computer.
@@ -163,7 +213,11 @@ class PlanetaryComputerLandsatFetcher:
         max_cloud_cover: float = 70.0,
         source_crs: str = "EPSG:4326",
         cache_dir: str = None,
-        use_cache: bool = True
+        use_cache: bool = True,
+        output_format: str = "geotiff",
+        compression_profile: str = "default",
+        zarr_format: int = 2,
+        zarr_layout: str = "directory",
     ) -> None:
         """Initialize the fetcher.
 
@@ -181,6 +235,11 @@ class PlanetaryComputerLandsatFetcher:
         self.source_crs = source_crs
         self.cache_dir = Path(cache_dir) if cache_dir else None
         self.use_cache = use_cache
+        #: Defaults for the downloader's output-format flag; validated up front.
+        self.output_format = normalize_output_format(output_format)
+        self.compression_profile = normalize_profile(compression_profile)
+        self.zarr_format = zarr_format
+        self.zarr_layout = zarr_layout
 
         # Validate bands against this class's own asset scheme.
         for band in self.bands:
@@ -195,6 +254,99 @@ class PlanetaryComputerLandsatFetcher:
             logger.error(f"Failed to connect to STAC API: {e}")
             raise AuthenticationError(f"Failed to connect to STAC API: {e}") from e
 
+    def _settings(
+        self,
+        output_format: str | None = None,
+        compression_profile: str | None = None,
+        zarr_format: int | None = None,
+        zarr_layout: str | None = None,
+    ) -> CompressionSettings:
+        """Resolve downloader flags (invalid values fail before any I/O)."""
+        return CompressionSettings.from_options(
+            output_format=output_format or self.output_format,
+            compression_profile=compression_profile or self.compression_profile,
+            zarr_format=self.zarr_format if zarr_format is None else zarr_format,
+            zarr_layout=self.zarr_layout if zarr_layout is None else zarr_layout,
+        )
+
+    @staticmethod
+    def _cleanup_scene_files(scene_dir: Path) -> None:
+        """Remove partial GeoTIFF/Zarr outputs of a rejected scene."""
+        import contextlib
+        import shutil
+
+        for path in scene_dir.glob("*.tif"):
+            with contextlib.suppress(OSError):
+                path.unlink()
+        index = scene_dir / "bands.json"
+        if index.is_file():
+            try:
+                store_name = json.loads(index.read_text(encoding="utf-8")).get("store")
+            except (OSError, ValueError):
+                store_name = None
+            with contextlib.suppress(OSError):
+                index.unlink()
+            if store_name:
+                store = scene_dir / store_name
+                with contextlib.suppress(OSError):
+                    if store.is_dir():
+                        shutil.rmtree(store)
+                    else:
+                        store.unlink(missing_ok=True)
+
+    def _finish_bands(
+        self,
+        output_dir: Path,
+        downloaded_files: dict[str, Path],
+        *,
+        settings: CompressionSettings,
+        item_id: str,
+        min_coverage_ratio: float,
+        red_data: np.ndarray | None,
+        red_nodata: float | None,
+        arrays: dict[str, np.ndarray] | None = None,
+        grid: dict[str, Any] | None = None,
+    ) -> dict[str, Path]:
+        """Write a Zarr store when requested and validate ROI coverage."""
+        if settings.output_format == "zarr":
+            if not arrays:
+                raise DownloadError(f"No bands could be written as Zarr for {item_id}")
+            store_name = "scene.zip" if settings.zarr_layout == "zip" else "scene.zarr"
+            downloaded_files = write_zarr_scene(
+                output_dir / store_name,
+                arrays,
+                crs=grid["crs"] if grid else "EPSG:4326",
+                transform=grid["transform"] if grid else None,
+                nodata=grid.get("nodata") if grid else None,
+                settings=settings,
+            )
+
+        if red_data is None:
+            red_path = downloaded_files.get("red")
+            if red_path and Path(red_path).exists():
+                with rasterio.open(str(red_path)) as src:
+                    red_data, red_nodata = src.read(1), src.nodata
+
+        if red_data is not None:
+            if red_nodata is not None and np.issubdtype(red_data.dtype, np.floating) and np.isnan(red_nodata):
+                valid = np.isfinite(red_data)
+            elif red_nodata is None:
+                valid = np.ones(red_data.shape, dtype=bool)
+            else:
+                valid = red_data != red_nodata
+            valid &= red_data > 0
+            ratio = float(np.count_nonzero(valid)) / valid.size if valid.size else 0.0
+            logger.info(f"Valid coverage for {item_id}: {ratio:.3f}")
+            if ratio < min_coverage_ratio:
+                self._cleanup_scene_files(output_dir)
+                raise DownloadError(
+                    f"Scene {item_id} has insufficient valid pixel coverage "
+                    f"({ratio:.1%} < {min_coverage_ratio:.1%})"
+                )
+        else:
+            logger.warning("Could not check coverage: red band not available")
+        return downloaded_files
+
     def fetch_scenes(
         self,
         roi_geometry: dict | BaseGeometry,
@@ -205,6 +357,10 @@ class PlanetaryComputerLandsatFetcher:
         sort_by: str = 'date',
         min_coverage_ratio: float = 1,
         selected_ids: list[str] | None = None,
+        output_format: str | None = None,
+        compression_profile: str | None = None,
+        zarr_format: int | None = None,
+        zarr_layout: str | None = None,
     ) -> list[dict]:
         """
         Fetch and download Landsat scenes clipped to ROI.
@@ -239,6 +395,11 @@ class PlanetaryComputerLandsatFetcher:
             DownloadError: Band download failed for one or more scenes
             GeometryError: Invalid ROI geometry
         """
+        # Validate the output-format flag before creating any scene directory.
+        settings = self._settings(
+            output_format, compression_profile, zarr_format, zarr_layout
+        )
+
         # Normalize ROI geometry
         roi_geometry = self._normalize_geometry(roi_geometry)
         roi_bbox = list(roi_geometry.bounds)
@@ -293,19 +454,13 @@ class PlanetaryComputerLandsatFetcher:
                 # Download and clip bands
                 try:
                     downloaded_files = self.download_and_clip_bands(
-                        item, roi_bbox, scene_dir, resolution, min_coverage_ratio
+                        item, roi_bbox, scene_dir, resolution, min_coverage_ratio,
+                        settings=settings,
                     )
                 except DownloadError as e:
                     # Scene has insufficient coverage, try next scene
                     logger.warning(f"Skipping scene {item.id}: {e}")
-                    # Clean up the scene directory
-                    try:
-                        for f in scene_dir.iterdir():
-                            if f.is_file():
-                                f.unlink()
-                        scene_dir.rmdir()
-                    except Exception:
-                        pass
+                    self._cleanup_scene_files(scene_dir)
                     continue
 
                 # Create MTL.json
@@ -345,15 +500,31 @@ class PlanetaryComputerLandsatFetcher:
         """
         if not scene_dir.is_dir():
             return None
+        mtl_candidates = list(scene_dir.glob("MTL*.json")) + list(scene_dir.glob("*.json"))
+        if not mtl_candidates:
+            return None
+
+        index_path = scene_dir / "bands.json"
+        if index_path.is_file():
+            try:
+                index = json.loads(index_path.read_text(encoding="utf-8"))
+                store = scene_dir / index["store"]
+                names = set(index.get("bands", {}))
+            except (OSError, ValueError, KeyError):
+                return None
+            if not store.exists() or not set(self.bands).issubset(names):
+                return None
+            band_files = {
+                band: Path(index["bands"][band]) for band in self.bands
+            }
+            return band_files, mtl_candidates[0]
+
         band_files = {}
         for band in self.bands:
             band_path = scene_dir / f"{band}.tif"
             if not band_path.is_file():
                 return None
             band_files[band] = band_path
-        mtl_candidates = list(scene_dir.glob("MTL*.json")) + list(scene_dir.glob("*.json"))
-        if not mtl_candidates:
-            return None
         return band_files, mtl_candidates[0]
 
     def search_scenes(
@@ -528,7 +699,8 @@ class PlanetaryComputerLandsatFetcher:
         bbox: list[float],
         output_dir: Path,
         resolution: float = 30.0,
-        min_coverage_ratio: float = 0.55
+        min_coverage_ratio: float = 0.55,
+        settings: CompressionSettings | None = None,
     ) -> dict[str, Path]:
         """Download and clip Landsat bands using rasterio directly.
 
@@ -537,6 +709,8 @@ class PlanetaryComputerLandsatFetcher:
         This uses rasterio's windowed reading (HTTP range requests) and does
         not require stackstac, so it works on the "lite" dependency stack.
         """
+        settings = settings or CompressionSettings()
+
         try:
             import planetary_computer
             signed_item = planetary_computer.sign(item)
@@ -555,8 +729,13 @@ class PlanetaryComputerLandsatFetcher:
         if not asset_keys:
             raise DownloadError(f"No required bands found in item {item.id}")
 
+        out_crs = f"EPSG:{utm_epsg}"
         downloaded_files: dict[str, Path] = {}
         asset_to_internal = {k: k for k in self.bands}
+        arrays: dict[str, np.ndarray] = {}
+        grid: dict[str, Any] = {"crs": out_crs, "transform": None, "nodata": {}}
+        red_data: np.ndarray | None = None
+        red_nodata: float | None = None
 
         for asset_key in asset_keys:
             try:
@@ -606,20 +785,21 @@ class PlanetaryComputerLandsatFetcher:
                     out_transform = dst_transform
 
                 internal_name = asset_to_internal.get(asset_key, asset_key)
-                out_path = output_dir / f"{internal_name}.tif"
-
-                with rasterio.open(
-                    out_path, 'w',
-                    driver='GTiff',
-                    height=data.shape[0], width=data.shape[1],
-                    count=1, dtype=data.dtype,
-                    crs=out_crs, transform=out_transform,
-                    compress='lzw', nodata=nodata_val,
-                ) as dst:
-                    dst.write(data.astype(data.dtype), 1)
-
-                downloaded_files[internal_name] = out_path
-                logger.info(f"Saved Landsat band {internal_name} -> {out_path}")
+                grid["transform"] = out_transform
+                grid["nodata"][internal_name] = nodata_val
+                if settings.output_format == "zarr":
+                    arrays[internal_name] = data
+                    logger.info(f"Buffered Landsat band {internal_name} for Zarr")
+                else:
+                    out_path = create_geotiff(
+                        output_dir / f"{internal_name}.tif", data,
+                        crs=out_crs, transform=out_transform,
+                        nodata=nodata_val, settings=settings,
+                    )
+                    downloaded_files[internal_name] = out_path
+                    logger.info(f"Saved Landsat band {internal_name} -> {out_path}")
+                if internal_name == "red":
+                    red_data, red_nodata = data, nodata_val
 
                 del data
                 gc.collect()
@@ -631,31 +811,11 @@ class PlanetaryComputerLandsatFetcher:
         if not downloaded_files:
             raise DownloadError(f"No bands could be downloaded for {item.id}")
 
-        # Coverage check
-        red_band_path = downloaded_files.get('red')
-        if red_band_path and red_band_path.exists():
-            with rasterio.open(red_band_path) as src:
-                arr = src.read(1)
-                nodata = src.nodata if src.nodata is not None else -9999
-                valid = (arr != nodata) & (arr > 0)
-                total = valid.size
-                valid_count = int(np.count_nonzero(valid))
-                if total > 0:
-                    ratio = valid_count / total
-                    logger.info(f"Valid coverage for {item.id}: {ratio:.3f} ({valid_count}/{total} pixels)")
-                    if ratio < min_coverage_ratio:
-                        for f in downloaded_files.values():
-                            if f and f.exists():
-                                with contextlib.suppress(BaseException):
-                                    f.unlink()
-                        raise DownloadError(
-                            f"Scene {item.id} has insufficient valid pixel coverage "
-                            f"({ratio:.1%} < {min_coverage_ratio:.1%})"
-                        )
-        else:
-            logger.warning("Could not check coverage: red band not available")
-
-        return downloaded_files
+        return self._finish_bands(
+            output_dir, downloaded_files, settings=settings, item_id=item.id,
+            min_coverage_ratio=min_coverage_ratio, red_data=red_data,
+            red_nodata=red_nodata, arrays=arrays, grid=grid,
+        )
 
     def _create_mtl_metadata(self, item, output_dir: Path) -> Path:
         """Create MTL.json from STAC item properties.
@@ -992,6 +1152,7 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
         output_dir: Path,
         resolution: float = 10.0,
         min_coverage_ratio: float = 0.55,
+        settings: CompressionSettings | None = None,
     ) -> dict[str, Path]:
         """Download and clip Sentinel-2 bands using rasterio directly.
 
@@ -1010,11 +1171,14 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
                 f"MPC authentication failed for {item.id}: {e}"
             ) from e
 
+        settings = settings or CompressionSettings()
+
         utm_epsg = self._get_utm_epsg(bbox)
         transformer = Transformer.from_crs("EPSG:4326", f"EPSG:{utm_epsg}", always_xy=True)
         min_x, min_y = transformer.transform(bbox[0], bbox[1])
         max_x, max_y = transformer.transform(bbox[2], bbox[3])
         utm_bounds = (min_x, min_y, max_x, max_y)
+        out_crs = f"EPSG:{utm_epsg}"
 
         # Resolve internal band names → Sentinel asset keys
         asset_keys = [
@@ -1032,6 +1196,10 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
         # Download and process each band individually to avoid file handle issues
         downloaded_files: dict[str, Path] = {}
         asset_to_internal = {v: k for k, v in self.SENTINEL_BAND_MAPPING.items()}
+        arrays: dict[str, np.ndarray] = {}
+        grid: dict[str, Any] = {"crs": out_crs, "transform": None, "nodata": {}}
+        red_data: np.ndarray | None = None
+        red_nodata: float | None = None
 
         for asset_key in asset_keys:
             try:
@@ -1086,20 +1254,21 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
                     out_transform = dst_transform
 
                 internal_name = asset_to_internal.get(asset_key, asset_key)
-                out_path = output_dir / f"{internal_name}.tif"
-
-                with rasterio.open(
-                    out_path, 'w',
-                    driver='GTiff',
-                    height=data.shape[0], width=data.shape[1],
-                    count=1, dtype=data.dtype,
-                    crs=out_crs, transform=out_transform,
-                    compress='lzw', nodata=nodata_val,
-                ) as dst:
-                    dst.write(data.astype(data.dtype), 1)
-
-                downloaded_files[internal_name] = out_path
-                logger.info(f"Saved Sentinel-2 band {internal_name} → {out_path}")
+                grid["transform"] = out_transform
+                grid["nodata"][internal_name] = nodata_val
+                if settings.output_format == "zarr":
+                    arrays[internal_name] = data
+                    logger.info(f"Buffered Sentinel-2 band {internal_name} for Zarr")
+                else:
+                    out_path = create_geotiff(
+                        output_dir / f"{internal_name}.tif", data,
+                        crs=out_crs, transform=out_transform,
+                        nodata=nodata_val, settings=settings,
+                    )
+                    downloaded_files[internal_name] = out_path
+                    logger.info(f"Saved Sentinel-2 band {internal_name} -> {out_path}")
+                if internal_name == "red" or not red_data:
+                    red_data, red_nodata = data, nodata_val
 
                 del data
                 gc.collect()
@@ -1108,34 +1277,14 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
                 logger.warning(f"Failed to download band {asset_key}: {e}")
                 continue
 
-        if not downloaded_files:
+        if not downloaded_files and not arrays:
             raise DownloadError(f"No bands could be downloaded for {item.id}")
 
-        # Coverage check (first downloaded band)
-        if downloaded_files:
-            first_name = list(downloaded_files.keys())[0]
-            first_path = downloaded_files[first_name]
-            if first_path.exists():
-                with rasterio.open(str(first_path)) as src:
-                    arr = src.read(1)
-                    nodata = src.nodata if src.nodata is not None else -9999
-                    valid = (arr != nodata) & (arr > 0)
-                    total = valid.size
-                    valid_count = int(np.count_nonzero(valid))
-                    if total > 0:
-                        ratio = valid_count / total
-                        logger.info(
-                            f"Valid coverage for {item.id}: {ratio:.3f} "
-                            f"({valid_count}/{total} pixels)"
-                        )
-                        if ratio < min_coverage_ratio:
-                            for f in downloaded_files.values():
-                                f.unlink(missing_ok=True)
-                            raise DownloadError(
-                                f"Scene {item.id} coverage {ratio:.1%} "
-                                f"< {min_coverage_ratio:.1%}"
-                            )
-        return downloaded_files
+        return self._finish_bands(
+            output_dir, downloaded_files, settings=settings, item_id=item.id,
+            min_coverage_ratio=min_coverage_ratio, red_data=red_data,
+            red_nodata=red_nodata, arrays=arrays, grid=grid,
+        )
 
     def _create_mtl_metadata(self, item, output_dir: Path) -> Path:
         """Create an MTL.json from Sentinel-2 STAC properties."""
@@ -1273,6 +1422,609 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
                 f"Tried {len(full_coverage_items)} scene(s)."
             )
         return results
+
+
+# ---------------------------------------------------------------------------
+# HLS v2.0 (L30 / S30)
+# ---------------------------------------------------------------------------
+
+
+class HLSPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
+    """Fetch HLS v2.0 L30/S30 scenes from Planetary Computer.
+
+    Unlike the Landsat/Sentinel fetchers, HLS scene selection is based on the
+    cloud fraction measured **inside the ROI** on the clipped Fmask, not on the
+    STAC ``eo:cloud_cover`` of the whole tile.  The Fmask is therefore fetched
+    and clipped first; reflectance bands are only downloaded for scenes that
+    pass ``max_roi_cloud_cover``.
+
+    ``mask_clouds`` is opt-in: by default reflectance is written unchanged
+    (rescaled floats, no introduced NaN) and the Fmask bit field is preserved.
+    """
+
+    def __init__(
+        self,
+        product: str = "L30",
+        bands: list[str] | None = None,
+        max_cloud_cover: float = 70.0,
+        source_crs: str = "EPSG:4326",
+        max_roi_cloud_cover: float = 0.30,
+        cache_dir: str | None = None,
+        use_cache: bool = True,
+    ) -> None:
+        product = str(product).upper()
+        if product not in ("L30", "S30"):
+            raise ValueError(f"Unknown HLS product: {product}. Expected 'L30' or 'S30'")
+        if not 0.0 <= float(max_roi_cloud_cover) <= 1.0:
+            raise ValueError("max_roi_cloud_cover must be a fraction in [0, 1]")
+
+        self.product = product
+        self.collection = f"hls2-{product.lower()}"
+        self.BAND_MAPPING = dict(
+            HLS_L30_BAND_MAPPING if product == "L30" else HLS_S30_BAND_MAPPING
+        )
+        self.max_roi_cloud_cover = float(max_roi_cloud_cover)
+        default_bands = (
+            HLS_REQUIRED_BANDS.copy() if product == "L30" else HLS_S30_REQUIRED_BANDS.copy()
+        )
+        super().__init__(
+            collection=self.collection,
+            bands=bands or default_bands,
+            max_cloud_cover=max_cloud_cover,
+            source_crs=source_crs,
+            cache_dir=cache_dir,
+            use_cache=use_cache,
+        )
+
+    # -- signing / windowed COG access ----------------------------------
+    def _sign_item(self, item):
+        """Sign a STAC item once so Fmask and reflectance share the same hrefs."""
+        try:
+            import planetary_computer
+
+            return planetary_computer.sign(item)
+        except Exception as e:
+            raise AuthenticationError(
+                f"MPC authentication failed for item {getattr(item, 'id', '?')}: {e}"
+            ) from e
+
+    def _windowed_read(
+        self,
+        signed_item,
+        asset_key: str,
+        bbox: list[float],
+        out_epsg: int,
+        *,
+        is_fmask: bool,
+    ) -> tuple[np.ndarray, object, str, float | None]:
+        """Read the ROI window of one COG and reproject to the output grid.
+
+        Fmask is a categorical bit field and is *always* resampled with
+        ``nearest``; reflectance uses bilinear only when a CRS change is
+        genuinely required.
+        """
+        from rasterio.windows import from_bounds
+
+        asset_href = signed_item.assets[asset_key].href
+        with rasterio.open(asset_href) as src:
+            src_crs = src.crs
+            src_transform = src.transform
+            nodata = src.nodata
+            transformer = Transformer.from_crs(
+                "EPSG:4326", f"EPSG:{out_epsg}", always_xy=True
+            )
+            min_x, min_y = transformer.transform(bbox[0], bbox[1])
+            max_x, max_y = transformer.transform(bbox[2], bbox[3])
+            roi_bounds = (min_x, min_y, max_x, max_y)
+
+            window = from_bounds(
+                roi_bounds[0], roi_bounds[1], roi_bounds[2], roi_bounds[3], src_transform
+            )
+            data = src.read(1, window=window)
+            out_transform = src.window_transform(window)
+
+        if data.size == 0:
+            raise DownloadError(
+                f"Asset {asset_key} of {signed_item.id} has no pixels inside the ROI"
+            )
+
+        out_crs = f"EPSG:{out_epsg}"
+        if str(src_crs) != out_crs:
+            from rasterio.warp import (
+                Resampling,
+                calculate_default_transform,
+                reproject,
+            )
+
+            dst_transform, dst_width, dst_height = calculate_default_transform(
+                src_crs,
+                out_crs,
+                data.shape[1],
+                data.shape[0],
+                roi_bounds[0],
+                roi_bounds[1],
+                roi_bounds[2],
+                roi_bounds[3],
+            )
+            dst_data = np.zeros((dst_height, dst_width), dtype=data.dtype)
+            resampling = Resampling.nearest if is_fmask else Resampling.bilinear
+            reproject(
+                source=data,
+                destination=dst_data,
+                src_transform=out_transform,
+                src_crs=src_crs,
+                dst_transform=dst_transform,
+                dst_crs=out_crs,
+                src_nodata=nodata,
+                dst_nodata=nodata,
+                resampling=resampling,
+            )
+            data, out_transform = dst_data, dst_transform
+
+        return data, out_transform, out_crs, nodata
+
+    def _download_fmask(
+        self,
+        signed_item,
+        bbox: list[float],
+        output_dir: Path,
+        resolution: float = 30.0,
+        out_epsg: int | None = None,
+        settings: CompressionSettings | None = None,
+    ) -> tuple[Path, np.ndarray, dict]:
+        """Fetch and clip Fmask first; write it with source dtype/nodata intact."""
+        settings = settings or CompressionSettings()
+        out_epsg = out_epsg or self._get_utm_epsg(bbox)
+        asset_key = self.BAND_MAPPING["fmask"]
+        if asset_key not in signed_item.assets:
+            raise DownloadError(
+                f"HLS item {signed_item.id} has no {asset_key} asset; "
+                "ROI cloud cover cannot be measured"
+            )
+
+        data, transform, crs, _nodata = self._windowed_read(
+            signed_item, asset_key, bbox, out_epsg, is_fmask=True
+        )
+        data = data.astype(np.uint8, copy=False)
+
+        out_path = output_dir / "fmask.tif"
+        if settings.output_format == "zarr":
+            # Fmask is still written as a GeoTIFF for ROI cloud checks; the
+            # Zarr store is assembled from all bands later in download_and_clip_bands.
+            pass
+        create_geotiff(
+            out_path, data, crs=crs, transform=transform,
+            nodata=HLS_FMASK_NODATA, settings=settings,
+        )
+
+        return out_path, data, {
+            "crs": crs,
+            "transform": transform,
+            "nodata": HLS_FMASK_NODATA,
+        }
+
+    # -- band writing ----------------------------------------------------
+    def download_and_clip_bands(
+        self,
+        item,
+        bbox: list[float],
+        output_dir: Path,
+        resolution: float = 30.0,
+        min_coverage_ratio: float = 0.55,
+        *,
+        signed_item=None,
+        fmask_data: np.ndarray | None = None,
+        fmask_grid: dict | None = None,
+        mask_clouds: bool = False,
+        settings: CompressionSettings | None = None,
+    ) -> dict[str, Path]:
+        """Write ROI-clipped HLS bands; mask reflectance only if requested.
+
+        ``fmask_data``/``fmask_grid`` are the values cached by the ROI cloud
+        pre-check so masking uses exactly the mask that gated the scene.
+        """
+        settings = settings or CompressionSettings()
+        signed_item = signed_item if signed_item is not None else self._sign_item(item)
+        out_epsg = self._get_utm_epsg(bbox)
+
+        if fmask_data is None:
+            fmask_path, fmask_data, fmask_grid = self._download_fmask(
+                signed_item, bbox, output_dir, resolution, out_epsg, settings=settings
+            )
+        else:
+            fmask_path = output_dir / "fmask.tif"
+
+        clear = None
+        if mask_clouds:
+            from ..preprocess.cloud_mask import HlsFmaskMasker
+
+            clear = np.asarray(HlsFmaskMasker().create_mask(fmask_data))
+
+        downloaded_files: dict[str, Path] = {"fmask": fmask_path}
+        for band in self.bands:
+            if band == "fmask":
+                continue
+            asset_key = self.BAND_MAPPING[band]
+            if asset_key not in signed_item.assets:
+                logger.warning(
+                    "HLS item %s has no %s asset; skipping band %s",
+                    signed_item.id, asset_key, band,
+                )
+                continue
+
+            data, transform, crs, nodata = self._windowed_read(
+                signed_item, asset_key, bbox, out_epsg, is_fmask=False
+            )
+            if fmask_grid is not None and (
+                str(crs) != str(fmask_grid["crs"])
+                or tuple(transform) != tuple(fmask_grid["transform"])
+            ):
+                raise DownloadError(
+                    f"Fmask/reflectance grid mismatch for {signed_item.id} on {asset_key}"
+                )
+            if clear is not None and data.shape != clear.shape:
+                raise DownloadError(
+                    f"HLS Fmask/reflectance grid mismatch for {signed_item.id}: "
+                    f"{clear.shape} vs {data.shape}"
+                )
+
+            # Convert nodata to NaN *before* scaling, then apply the HLS scale.
+            data = data.astype(np.float32)
+            source_nodata = HLS_NODATA if nodata is None else nodata
+            data[data == source_nodata] = np.nan
+            data *= HLS_SR_SCALE
+            if clear is not None:
+                data[~clear] = np.nan
+
+            out_path = output_dir / f"{band}.tif"
+            with rasterio.open(
+                out_path,
+                "w",
+                driver="GTiff",
+                height=data.shape[0],
+                width=data.shape[1],
+                count=1,
+                dtype="float32",
+                crs=crs,
+                transform=transform,
+                compress="lzw",
+                nodata=np.nan,
+            ) as dst:
+                dst.write(data, 1)
+            downloaded_files[band] = out_path
+
+        if len(downloaded_files) <= 1:
+            raise DownloadError(f"No HLS reflectance bands could be downloaded for {item.id}")
+
+        # Coverage check mirrors the Landsat/Sentinel behaviour, but on the
+        # scaled float reflectance (NaN is the nodata marker).
+        red_path = downloaded_files.get("red")
+        if red_path is not None:
+            with rasterio.open(red_path) as src:
+                arr = src.read(1)
+                valid = np.isfinite(arr) & (arr > 0)
+                ratio = float(np.count_nonzero(valid)) / valid.size if valid.size else 0.0
+            logger.info("Valid coverage for %s: %.3f", item.id, ratio)
+            if ratio < min_coverage_ratio:
+                for path in downloaded_files.values():
+                    path.unlink(missing_ok=True)
+                raise DownloadError(
+                    f"Scene {item.id} has insufficient valid pixel coverage "
+                    f"({ratio:.1%} < {min_coverage_ratio:.1%})"
+                )
+
+        return downloaded_files
+
+    # -- metadata --------------------------------------------------------
+    @staticmethod
+    def _tile_from_item(item) -> str | None:
+        """MGRS tile from STAC properties or the HLS product ID.
+
+        MPC's `hls2-*` items do not publish ``hls:mgrs_tile``; the tile is the
+        ``T39RTQ`` segment of e.g. ``HLS.L30.T39RTQ.2024177T071431.v2.0``.
+        """
+        props = item.properties
+        for key in ("hls:mgrs_tile", "mgrs:grid_code", "grid:code", "hls:tile"):
+            if props.get(key):
+                return str(props[key])
+        for segment in str(item.id).split("."):
+            if segment.startswith("T") and len(segment) == 6 and segment[1:].isalnum():
+                return segment[1:]
+        return None
+
+    @staticmethod
+    def _epsg_from_item(item) -> int | None:
+        """EPSG from ``proj:epsg`` or the ``proj:code`` string used by MPC."""
+        props = item.properties
+        if props.get("proj:epsg") is not None:
+            return int(props["proj:epsg"])
+        code = props.get("proj:code")
+        if code:
+            text = str(code).upper().replace("EPSG:", "").strip()
+            if text.isdigit():
+                return int(text)
+        return None
+
+    def _create_mtl_metadata(
+        self,
+        item,
+        output_dir: Path,
+        *,
+        mask_clouds: bool = False,
+        roi_cloud_cover: float | None = None,
+        cloud_masker: str | None = None,
+    ) -> Path:
+        """Write an MTL.json with HLS provenance and ROI cloud information."""
+        from ..preprocess.cloud_mask import HlsFmaskMasker
+
+        scene_id = item.id
+        scene_date = item.properties["datetime"][:10]
+        cloud_cover = item.properties.get("eo:cloud_cover", item.properties.get("cloud_cover", 0.0))
+        props = item.properties
+        tile = self._tile_from_item(item)
+        epsg = self._epsg_from_item(item)
+        sun_elevation = props.get("view:sun_elevation")
+        if sun_elevation is None and props.get("view:sun_zenith") is not None:
+            sun_elevation = 90.0 - float(props["view:sun_zenith"])
+        sun_azimuth = props.get("view:sun_azimuth")
+
+        mtl_data = {
+            "item_id": scene_id,
+            "datetime": scene_date,
+            "platform": props.get("platform", f"hls-{self.product.lower()}"),
+            "product": self.product,
+            "tile": tile,
+            "proj:epsg": epsg,
+            "cloud_cover": cloud_cover,
+            "path": None,
+            "row": None,
+            "sun_elevation": sun_elevation,
+            "sun_azimuth": sun_azimuth,
+            "mask_clouds": bool(mask_clouds),
+            "cloud_masker": cloud_masker or HlsFmaskMasker.MASKER_VERSION,
+            "roi_cloud_cover": roi_cloud_cover,
+            "sr_scale": HLS_SR_SCALE,
+            "fmask_nodata": HLS_FMASK_NODATA,
+            "geometry": item.geometry,
+            "bbox": item.bbox,
+            "collection": item.collection_id,
+            "properties": props,
+            "assets": list(item.assets.keys()),
+        }
+        mtl_data["METADATA"] = {
+            "PRODUCT_METADATA": {
+                "PRODUCT_ID": scene_id,
+                "ACQUISITION_DATE": scene_date,
+                "PRODUCT": self.product,
+                "MGRS_TILE": tile,
+                "WRS Path": "N/A (HLS uses MGRS tiles, not WRS-2)",
+                "WRS Row": "N/A (HLS uses MGRS tiles, not WRS-2)",
+                "CLOUD_COVER": cloud_cover,
+                "ROI_CLOUD_COVER": roi_cloud_cover,
+            },
+            "SUN_PARAMETERS": {
+                "SUN_ELEVATION": sun_elevation,
+                "SUN_AZIMUTH": sun_azimuth,
+            },
+            "PROCESSING": {
+                "MASK_CLOUDS": bool(mask_clouds),
+                "CLOUD_MASKER": cloud_masker or HlsFmaskMasker.MASKER_VERSION,
+                "SR_SCALE": HLS_SR_SCALE,
+            },
+        }
+
+        mtl_path = output_dir / "MTL.json"
+        with open(mtl_path, "w") as f:
+            json.dump(mtl_data, f, indent=2, default=str)
+        logger.info("Created HLS MTL.json at %s", mtl_path)
+        return mtl_path
+
+    # -- scene loop ------------------------------------------------------
+    @staticmethod
+    def _cleanup_scene_dir(scene_dir: Path) -> None:
+        """Remove a rejected/partially downloaded scene directory."""
+        try:
+            for file in scene_dir.iterdir():
+                if file.is_file():
+                    file.unlink()
+            scene_dir.rmdir()
+        except OSError as exc:  # pragma: no cover - best effort cleanup
+            logger.debug("Could not remove scene dir %s: %s", scene_dir, exc)
+
+    def _reusable_scene(self, scene_dir: Path, mask_clouds: bool):
+        """Only reuse a cached scene when its masking provenance matches."""
+        existing = self._find_existing_scene(scene_dir)
+        if existing is None:
+            return None
+        try:
+            with open(existing[1]) as f:
+                recorded = bool(json.load(f).get("mask_clouds", False))
+        except (OSError, ValueError):
+            return None
+        if recorded != bool(mask_clouds):
+            return None
+        return existing
+
+    def fetch_scenes(
+        self,
+        roi_geometry: dict | BaseGeometry,
+        date_range: tuple[str | datetime, str | datetime],
+        output_dir: str,
+        min_cloud_cover: float = 0.0,
+        resolution: float = 30.0,
+        sort_by: str = "date",
+        min_coverage_ratio: float = 0.55,
+        selected_ids: list[str] | None = None,
+        mask_clouds: bool = False,
+        max_roi_cloud_cover: float | None = None,
+    ) -> list[dict]:
+        """Download HLS scenes whose *ROI* cloud cover is below the limit.
+
+        Scene-level ``eo:cloud_cover`` is only a coarse catalog filter.  Each
+        candidate's Fmask is clipped to the ROI first; scenes above the ROI
+        threshold are logged, their partial directory removed, and the next
+        candidate is tried.
+        """
+        from ..preprocess.cloud_mask import HlsFmaskMasker
+
+        threshold = (
+            self.max_roi_cloud_cover
+            if max_roi_cloud_cover is None
+            else float(max_roi_cloud_cover)
+        )
+        if not 0.0 <= threshold <= 1.0:
+            raise ValueError("max_roi_cloud_cover must be a fraction in [0, 1]")
+
+        roi_geometry = self._normalize_geometry(roi_geometry)
+        roi_bbox = list(roi_geometry.bounds)
+        start_date, end_date = self._normalize_dates(date_range)
+
+        output_path = Path(output_dir)
+        output_path.mkdir(parents=True, exist_ok=True)
+
+        items = self._search_scenes_by_bbox(roi_bbox, start_date, end_date, min_cloud_cover)
+        candidates = self._filter_full_coverage(roi_bbox, items)
+        if not candidates:
+            raise NoSceneFoundError("No HLS scenes found with full ROI coverage")
+
+        if sort_by == "cloud_cover":
+            candidates.sort(
+                key=lambda it: it.properties.get(
+                    "eo:cloud_cover", it.properties.get("cloud_cover", 100.0)
+                )
+            )
+        else:
+            candidates.sort(key=lambda it: it.datetime)
+
+        if selected_ids is not None:
+            wanted = {str(sid) for sid in selected_ids}
+            candidates = [item for item in candidates if str(item.id) in wanted]
+            if not candidates:
+                logger.info("None of the selected HLS scenes matched the catalog")
+                return []
+
+        masker = HlsFmaskMasker()
+        results: list[dict] = []
+        for item in candidates:
+            scene_date = item.properties["datetime"][:10]
+            tile = self._tile_from_item(item) or "unknown"
+            scene_dir = output_path / f"hls{self.product.lower()}_{scene_date}_{tile}"
+
+            existing = self._reusable_scene(scene_dir, mask_clouds)
+            if existing is not None:
+                downloaded_files, mtl_path = existing
+                logger.info("HLS scene %s already downloaded, skipping: %s", item.id, scene_dir)
+                roi_cover = None
+                try:
+                    with open(mtl_path) as f:
+                        roi_cover = json.load(f).get("roi_cloud_cover")
+                except (OSError, ValueError):  # pragma: no cover - legacy metadata
+                    pass
+                results.append({
+                    "scene_id": item.id,
+                    "date": scene_date,
+                    "cloud_cover": item.properties.get(
+                        "eo:cloud_cover", item.properties.get("cloud_cover", 0.0)
+                    ),
+                    "product": self.product,
+                    "tile": tile,
+                    "path": None,
+                    "row": None,
+                    "roi_cloud_cover": roi_cover,
+                    "mask_clouds": bool(mask_clouds),
+                    "directory": str(scene_dir),
+                    "bands_downloaded": len(downloaded_files),
+                    "mtl_file": str(mtl_path),
+                    "band_files": downloaded_files,
+                })
+                continue
+
+            scene_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                signed_item = self._sign_item(item)
+                # Fmask first: no reflectance band is fetched until the ROI
+                # cloud fraction is known.
+                _fmask_path, fmask_data, fmask_grid = self._download_fmask(
+                    signed_item, roi_bbox, scene_dir, resolution
+                )
+                roi_fraction = masker.roi_cloud_fraction(fmask_data)
+                if roi_fraction > threshold:
+                    logger.warning(
+                        "Skipping HLS scene %s: ROI cloud cover %.1f%% > %.1f%% "
+                        "(STAC eo:cloud_cover was %s%%)",
+                        item.id,
+                        roi_fraction * 100,
+                        threshold * 100,
+                        item.properties.get("eo:cloud_cover", "n/a"),
+                    )
+                    self._cleanup_scene_dir(scene_dir)
+                    continue
+
+                logger.info(
+                    "HLS scene %s ROI cloud cover %.1f%% <= %.1f%% — downloading bands",
+                    item.id, roi_fraction * 100, threshold * 100,
+                )
+                downloaded_files = self.download_and_clip_bands(
+                    item,
+                    roi_bbox,
+                    scene_dir,
+                    resolution,
+                    min_coverage_ratio,
+                    signed_item=signed_item,
+                    fmask_data=fmask_data,
+                    fmask_grid=fmask_grid,
+                    mask_clouds=mask_clouds,
+                )
+            except DownloadError as e:
+                logger.warning("Skipping HLS scene %s: %s", item.id, e)
+                self._cleanup_scene_dir(scene_dir)
+                continue
+
+            mtl_path = self._create_mtl_metadata(
+                item,
+                scene_dir,
+                mask_clouds=mask_clouds,
+                roi_cloud_cover=roi_fraction,
+                cloud_masker=masker.MASKER_VERSION,
+            )
+            results.append({
+                "scene_id": item.id,
+                "date": scene_date,
+                "cloud_cover": item.properties.get(
+                    "eo:cloud_cover", item.properties.get("cloud_cover", 0.0)
+                ),
+                "product": self.product,
+                "tile": tile,
+                "path": None,
+                "row": None,
+                "roi_cloud_cover": roi_fraction,
+                "mask_clouds": bool(mask_clouds),
+                "directory": str(scene_dir),
+                "bands_downloaded": len(downloaded_files),
+                "mtl_file": str(mtl_path),
+                "band_files": downloaded_files,
+            })
+
+        if not results:
+            raise NoSceneFoundError(
+                f"No HLS scenes with ROI cloud cover <= {threshold:.0%}. "
+                f"Tried {len(candidates)} candidate(s) with max_roi_cloud_cover={threshold:.2f}"
+            )
+        return results
+
+
+class HLSL30Fetcher(HLSPlanetaryComputerFetcher):
+    """HLS Landsat-30m fetcher (collection ``hls2-l30``)."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(product="L30", **kwargs)
+
+
+class HLSS30Fetcher(HLSPlanetaryComputerFetcher):
+    """HLS Sentinel-30m fetcher (collection ``hls2-s30``)."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(product="S30", **kwargs)
 
 
 # ---------------------------------------------------------------------------

@@ -55,6 +55,10 @@ class TestCollectionFor:
     def test_sentinel1_collection(self):
         assert catalog.collection_for("sentinel-1") == "sentinel-1-grd"
 
+    def test_hls_collections(self):
+        assert catalog.collection_for("hls-l30") == "hls2-l30"
+        assert catalog.collection_for("hls-s30") == "hls2-s30"
+
     def test_unknown_satellite(self):
         with pytest.raises(catalog.CatalogError, match="Unsupported satellite"):
             catalog.collection_for("modis")
@@ -63,7 +67,9 @@ class TestCollectionFor:
 class TestCloudAvailability:
     """Sentinel-1 is a SAR mission: it has no cloud-cover property at all."""
 
-    @pytest.mark.parametrize("satellite", ["landsat-8", "landsat-9", "sentinel-2"])
+    @pytest.mark.parametrize(
+        "satellite", ["landsat-8", "landsat-9", "sentinel-2", "hls-l30", "hls-s30"]
+    )
     def test_optical_satellites_publish_cloud_cover(self, satellite):
         assert catalog.has_cloud_cover(satellite) is True
 
@@ -277,6 +283,23 @@ class TestBuildFetcher:
         assert issubclass(
             Sentinel1PlanetaryComputerFetcher, PlanetaryComputerLandsatFetcher
         )
+
+    def test_hls_builds_the_matching_product_fetcher(self):
+        """``hls-l30``/``hls-s30`` must map to the product-specific fetcher."""
+        try:
+            from data_engine.io.planetary_computer_fetcher import (
+                HLSL30Fetcher,
+                HLSS30Fetcher,
+            )
+        except ImportError:  # pragma: no cover - lite test environment
+            pytest.skip("engine download stack not installed")
+
+        l30 = catalog.build_fetcher("hls-l30")
+        s30 = catalog.build_fetcher("hls-s30")
+        assert isinstance(l30, HLSL30Fetcher)
+        assert isinstance(s30, HLSS30Fetcher)
+        assert l30.collection == "hls2-l30"
+        assert s30.collection == "hls2-s30"
 
     def test_sentinel1_builds_the_grd_fetcher(self):
         """``sentinel-1`` must map to the GRD fetcher, not the optical one."""

@@ -27,7 +27,7 @@ USAGE_SECTIONS: list[tuple[str, str]] = [
         "Search tab",
         """\
 • ROI file: GeoJSON (.geojson/.json) or ESRI Shapefile (.shp).
-• Satellite: Landsat 8, Landsat 9 or Sentinel-2.
+• Satellite: Landsat 8, Landsat 9, Sentinel-2, HLS-L30 or HLS-S30.
 • Date range: YYYY-MM-DD, both days inclusive.
 • Cloud threshold: scenes above this cloud cover are dropped.
 • Min coverage: fraction of the ROI a scene footprint must cover.
@@ -41,7 +41,17 @@ USAGE_SECTIONS: list[tuple[str, str]] = [
 • Every required band of a selected scene is downloaded in full — there are no
   per-band checkboxes.
   Landsat 8/9 : blue, green, red, nir08, swir16, swir22, lwir11, qa_pixel
-  Sentinel-2  : blue, green, red, nir08 (B02, B03, B04, B08)
+  Sentinel-2  : blue, green, red, nir08, swir16, swir22, qa60, scl
+  HLS-L30     : blue (B02), green (B03), red (B04), nir08 (B05),
+                swir16 (B06), swir22 (B07), lwir11 (B10), fmask
+  HLS-S30     : blue (B02), green (B03), red (B04), nir08 (B08),
+                swir16 (B11), swir22 (B12), fmask
+• HLS: Fmask is clipped to the ROI first and the cloudy-pixel ratio is measured
+  there — the STAC cloud percentage describes the whole tile, not your ROI.
+  Scenes above 30 % ROI cloud cover are skipped automatically.
+• Mask clouds (HLS only): off by default, so reflectance stays raw. Tick it to
+  set Fmask-flagged pixels to NaN; Fmask itself is always kept intact and every
+  MTL.json records the measured ROI cloud fraction and the mask flag.
 • Bands are clipped to the ROI with HTTP range requests (only the ROI pixels
   are transferred).
 • Scenes land in <output>/scenes/<scene>/ together with MTL.json.

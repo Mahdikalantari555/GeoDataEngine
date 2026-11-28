@@ -26,6 +26,8 @@ dependencies = [
     "tqdm>=4.65",
     "requests>=2.28",
     "tenacity>=8.0",
+    "zarr>=2.14,<4",
+    "numcodecs>=0.12",
 ]
 
 [project.optional-dependencies]
@@ -57,6 +59,10 @@ dev = ["pytest>=8.0", "pytest-cov>=5.0"]
 testpaths = ["tests"]
 # The GUI suite needs `app/` and `src/` importable; conftest.py adds both.
 addopts = "--strict-markers"
+markers = [
+    "slow: network-backed HLS smoke tests (run with HLS_SMOKE=1)",
+    "network: tests that require Planetary Computer access",
+]
 
 [tool.mypy]
 strict = true

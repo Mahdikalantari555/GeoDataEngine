@@ -27,6 +27,7 @@ class TestAppConfigDefaults:
         assert cfg.sort_by in ("date", "cloud_cover")
         assert cfg.mode == "lite"
         assert cfg.preset in PRESET_NAMES
+        assert cfg.mask_clouds is False
         assert cfg.mirror_url == DEFAULT_MIRROR_URL
         assert 0.0 <= cfg.min_coverage_ratio <= 1.0
         assert cfg.selected_indices  # something pre-ticked
@@ -82,6 +83,7 @@ class TestSerialization:
             output_dir="/data/out",
             cloud_threshold=15.0,
             min_coverage_ratio=0.75,
+            mask_clouds=True,
             satellite="sentinel-2",
             sort_by="cloud_cover",
             crs_override="EPSG:32639",
@@ -97,6 +99,7 @@ class TestSerialization:
             "output_dir",
             "cloud_threshold",
             "min_coverage_ratio",
+            "mask_clouds",
             "satellite",
             "sort_by",
             "crs_override",

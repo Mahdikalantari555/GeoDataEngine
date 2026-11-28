@@ -56,6 +56,13 @@ class TestHelpDocument:
         assert "qa_pixel" in body
         assert "B08" in body
 
+    def test_hls_bands_and_roi_cloud_check_documented(self):
+        body = help_text.build_help_text()
+        assert "HLS-L30" in body and "HLS-S30" in body
+        assert "fmask" in body
+        assert "ROI" in body and "30 %" in body
+        assert "Mask clouds" in body
+
 
 class TestIndexEntries:
     def test_all_indices_have_formula_and_description(self):

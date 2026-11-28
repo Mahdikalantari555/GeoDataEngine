@@ -26,8 +26,17 @@ LANDSAT8 = "landsat-8"
 LANDSAT9 = "landsat-9"
 SENTINEL2 = "sentinel-2"
 SENTINEL1 = "sentinel-1"
+HLS_L30 = "hls-l30"
+HLS_S30 = "hls-s30"
 
-SATELLITES: tuple[str, ...] = (LANDSAT8, LANDSAT9, SENTINEL2, SENTINEL1)
+SATELLITES: tuple[str, ...] = (
+    LANDSAT8,
+    LANDSAT9,
+    SENTINEL2,
+    SENTINEL1,
+    HLS_L30,
+    HLS_S30,
+)
 
 #: Presets exposed in the Indices tab (mirrors ``OUTPUT_PRESETS`` in
 #: ``data_engine.config.settings`` but duplicated so the GUI never needs the
@@ -79,6 +88,8 @@ class AppConfig:
     output_dir: str = field(default_factory=lambda: str(default_output_dir()))
     cloud_threshold: float = 20.0
     min_coverage_ratio: float = 0.55
+    #: Set reflectance pixels flagged by HLS Fmask to NaN (HLS downloads only).
+    mask_clouds: bool = False
     satellite: str = LANDSAT8
     sort_by: str = "date"
     mirror_url: str = DEFAULT_MIRROR_URL
@@ -109,6 +120,7 @@ class AppConfig:
             cfg.sort_by = "date"
         if cfg.mode not in ("lite", "full"):
             cfg.mode = "lite"
+        cfg.mask_clouds = bool(cfg.mask_clouds)
         cfg.selected_indices = [i.upper() for i in cfg.selected_indices if i.upper() in BASIC_INDICES]
         if cfg.preset not in PRESET_NAMES:
             cfg.preset = "minimal"
@@ -125,6 +137,7 @@ class AppConfig:
             "output_dir": self.output_dir,
             "cloud_threshold": self.cloud_threshold,
             "min_coverage_ratio": self.min_coverage_ratio,
+            "mask_clouds": self.mask_clouds,
             "satellite": self.satellite,
             "sort_by": self.sort_by,
             "mirror_url": self.mirror_url,
@@ -218,6 +231,8 @@ __all__ = [
     "BASIC_INDICES",
     "CONFIG_FILENAME",
     "DEFAULT_MIRROR_URL",
+    "HLS_L30",
+    "HLS_S30",
     "LANDSAT8",
     "LANDSAT9",
     "METADATA_DIRNAME",

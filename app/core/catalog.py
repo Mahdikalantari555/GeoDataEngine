@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from .config import LANDSAT8, LANDSAT9, SENTINEL1, SENTINEL2
+from .config import HLS_L30, HLS_S30, LANDSAT8, LANDSAT9, SENTINEL1, SENTINEL2
 from .engine_loader import engine_module
 from .roi import ROI, ROIError
 
@@ -75,6 +75,10 @@ def collection_for(satellite: str) -> str:
         return "sentinel-2-l2a"
     if satellite == SENTINEL1:
         return "sentinel-1-grd"
+    if satellite == HLS_L30:
+        return "hls2-l30"
+    if satellite == HLS_S30:
+        return "hls2-s30"
     raise CatalogError(f"Unsupported satellite: {satellite}")
 
 
@@ -106,6 +110,10 @@ def build_fetcher(
 
     fetchers = engine_module("data_engine.io.planetary_computer_fetcher")
 
+    if satellite == HLS_L30:
+        return fetchers.HLSL30Fetcher(max_cloud_cover=max_cloud_cover)
+    if satellite == HLS_S30:
+        return fetchers.HLSS30Fetcher(max_cloud_cover=max_cloud_cover)
     if satellite == SENTINEL2:
         return fetchers.SentinelPlanetaryComputerFetcher(max_cloud_cover=max_cloud_cover)
     if satellite == SENTINEL1:

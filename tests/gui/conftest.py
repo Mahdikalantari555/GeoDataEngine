@@ -270,7 +270,7 @@ class FakeBridge:
 
     def download(
         self, satellite, roi, date_range, selected_ids, output_dir, *, max_cloud_cover,
-        min_coverage_ratio, sort_by, emit=None,
+        min_coverage_ratio, sort_by, mask_clouds=False, emit=None,
     ):
         self.download_calls.append(
             {
@@ -279,6 +279,7 @@ class FakeBridge:
                 "output_dir": Path(output_dir),
                 "min_coverage_ratio": min_coverage_ratio,
                 "sort_by": sort_by,
+                "mask_clouds": bool(mask_clouds),
             }
         )
         if self.download_error:

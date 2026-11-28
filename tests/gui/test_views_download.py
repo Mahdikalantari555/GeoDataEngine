@@ -102,6 +102,25 @@ class TestDownloadFlow:
         assert fake_bridge.download_calls == []
 
 
+class TestCloudMaskToggle:
+    def test_mask_checkbox_defaults_to_off(self, app):
+        assert app.mask_clouds_var.get() is False
+        assert app.session.config.mask_clouds is False
+
+    def test_toggle_is_persisted_in_config(self, app):
+        app.mask_clouds_var.set(True)
+        app._collect_config()
+        assert app.session.config.mask_clouds is True
+        app.session.save_config()
+        assert app.session.store.load().mask_clouds is True
+
+    def test_toggle_is_forwarded_to_the_engine(self, ready_app, fake_bridge):
+        ready_app.mask_clouds_var.set(True)
+        ready_app.select_all_results()
+        ready_app.download_selected()
+        assert fake_bridge.download_calls[-1]["mask_clouds"] is True
+
+
 class TestProgressWidget:
     def test_set_progress_fraction_and_label(self, app):
         app.set_progress(2, 4, "scene")

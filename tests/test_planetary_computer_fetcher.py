@@ -6,15 +6,31 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import numpy as np
 import pytest
+import rasterio
 from data_engine.io.errors import (
     DownloadError,
     GeometryError,
     NoSceneFoundError,
     PartialDataError,
 )
-from data_engine.io.planetary_computer_fetcher import PlanetaryComputerLandsatFetcher
+from data_engine.io.planetary_computer_fetcher import (
+    HLS_FMASK_NODATA,
+    HLS_NODATA,
+    HLS_REQUIRED_BANDS,
+    HLS_S30_REQUIRED_BANDS,
+    HLS_SR_SCALE,
+    HLSL30Fetcher,
+    HLSPlanetaryComputerFetcher,
+    HLSS30Fetcher,
+    PlanetaryComputerLandsatFetcher,
+)
+from rasterio.transform import from_origin
+from rasterio.warp import Resampling
 from shapely.geometry import box
+
+import data_engine.io.planetary_computer_fetcher as pcf
 
 
 class TestPlanetaryComputerLandsatFetcher:
@@ -864,6 +880,330 @@ class TestErrorClasses:
         assert "Missing bands: [blue, green]" in str(err)
         assert err.missing_bands == missing
         assert err.available_bands == available
+
+
+class TestHLSPlanetaryComputerFetcher:
+    """HLS L30/S30 tests: band map, scaling, Fmask dtype, ROI pre-check, masking."""
+
+    BBOX = [48.2, 30.9, 48.3, 31.0]
+    TRANSFORM = from_origin(210000.0, 3430000.0, 30.0, 30.0)
+
+    @pytest.fixture(autouse=True)
+    def no_stac_network(self):
+        """Fetchers must be constructible without contacting the STAC API."""
+        with patch.object(pcf.Client, "open"):
+            yield
+
+    @staticmethod
+    def make_item(
+        item_id: str = "HLS.L30.39SXC.20240601",
+        cloud: float = 5.0,
+        product: str = "L30",
+        *,
+        with_fmask: bool = True,
+    ):
+        item = Mock()
+        item.id = item_id
+        item.datetime = datetime(2024, 6, 1, 10, 0, 0)
+        item.properties = {
+            "datetime": "2024-06-01T10:00:00Z",
+            "eo:cloud_cover": cloud,
+            "platform": "landsat-8" if product == "L30" else "sentinel-2b",
+            "hls:mgrs_tile": "39SXC",
+            "proj:epsg": 32639,
+            "view:sun_elevation": 45.1,
+            "view:sun_azimuth": 123.4,
+        }
+        item.geometry = {
+            "type": "Polygon",
+            "coordinates": [[[48.2, 30.9], [48.3, 30.9], [48.3, 31.0],
+                             [48.2, 31.0], [48.2, 30.9]]],
+        }
+        item.bbox = [48.2, 30.9, 48.3, 31.0]
+        item.collection_id = f"hls2-{product.lower()}"
+        keys = ["B02", "B03", "B04", "B05", "B06", "B07", "B10",
+                "B08", "B11", "B12", "Fmask"]
+        item.assets = {
+            key: Mock(href=f"/fake/{key}.tif")
+            for key in keys
+            if with_fmask or key != "Fmask"
+        }
+        return item
+
+    def patch_read(self, fetcher, fmask_by_id, reflectance=1000):
+        """Patch windowed reads with synthetic COG pixels (no network)."""
+        def fake_read(signed_item, asset_key, bbox, out_epsg, *, is_fmask):
+            fmask = fmask_by_id[signed_item.id] if isinstance(fmask_by_id, dict) else fmask_by_id
+            shape = fmask.shape
+            if asset_key == "Fmask":
+                return np.asarray(fmask, dtype=np.uint8), self.TRANSFORM, "EPSG:32639", HLS_FMASK_NODATA
+            data = np.full(shape, reflectance, dtype=np.int16)
+            data.reshape(-1)[0] = HLS_NODATA  # one nodata pixel
+            return data, self.TRANSFORM, "EPSG:32639", HLS_NODATA
+
+        return patch.object(fetcher, "_windowed_read", side_effect=fake_read)
+
+    # -- 2. Band mapping / constants ------------------------------------
+    def test_init_defaults_and_collections(self):
+        fetcher = HLSPlanetaryComputerFetcher()
+        assert fetcher.collection == "hls2-l30"
+        assert fetcher.product == "L30"
+        assert fetcher.bands == HLS_REQUIRED_BANDS
+        assert fetcher.max_roi_cloud_cover == pytest.approx(0.30)
+
+    def test_l30_asset_names(self):
+        fetcher = HLSL30Fetcher()
+        assert [fetcher.BAND_MAPPING[b] for b in fetcher.bands] == [
+            "B02", "B03", "B04", "B05", "B06", "B07", "B10", "Fmask",
+        ]
+
+    def test_s30_asset_names_have_no_thermal_band(self):
+        fetcher = HLSS30Fetcher()
+        assert fetcher.collection == "hls2-s30"
+        assert fetcher.bands == HLS_S30_REQUIRED_BANDS
+        assert [fetcher.BAND_MAPPING[b] for b in fetcher.bands] == [
+            "B02", "B03", "B04", "B08", "B11", "B12", "Fmask",
+        ]
+        assert "B10" not in [fetcher.BAND_MAPPING[b] for b in fetcher.bands]
+
+    def test_invalid_product_and_threshold(self):
+        with pytest.raises(ValueError, match="Unknown HLS product"):
+            HLSPlanetaryComputerFetcher(product="S1")
+        with pytest.raises(ValueError, match="max_roi_cloud_cover"):
+            HLSPlanetaryComputerFetcher(max_roi_cloud_cover=1.5)
+
+    def test_scale_and_nodata_constants(self):
+        assert HLS_SR_SCALE == 0.0001
+        assert HLS_NODATA == -9999
+        assert HLS_FMASK_NODATA == 255
+
+    # -- 2/5. Scaling, Fmask dtype and masking ---------------------------
+    def test_scaling_nodata_and_fmask_dtype(self, tmp_path):
+        fetcher = HLSL30Fetcher()
+        item = self.make_item()
+        clear = np.full((4, 4), 64, dtype=np.uint8)
+        with self.patch_read(fetcher, clear), patch.object(fetcher, "_sign_item", return_value=item):
+            files = fetcher.download_and_clip_bands(
+                item, self.BBOX, tmp_path, min_coverage_ratio=0.0
+            )
+
+        with rasterio.open(files["blue"]) as src:
+            data = src.read(1)
+            assert src.dtypes == ("float32",)
+            assert src.nodata is not None and np.isnan(src.nodata)
+            assert np.isnan(data[0, 0])  # -9999 -> NaN, not -0.9999
+            assert data[0, 1] == pytest.approx(0.1)  # 1000 * 0.0001
+        with rasterio.open(files["fmask"]) as src:
+            assert src.dtypes == ("uint8",)
+            assert src.nodata == HLS_FMASK_NODATA
+            np.testing.assert_array_equal(src.read(1), clear)
+
+    def test_cloudy_fmask_value_is_stored_unchanged(self, tmp_path):
+        fetcher = HLSS30Fetcher()
+        item = self.make_item(product="S30")
+        fmask = np.full((4, 4), 192, dtype=np.uint8)  # high AOT, clear
+        with self.patch_read(fetcher, fmask), patch.object(fetcher, "_sign_item", return_value=item):
+            files = fetcher.download_and_clip_bands(item, self.BBOX, tmp_path)
+        with rasterio.open(files["fmask"]) as src:
+            np.testing.assert_array_equal(src.read(1), fmask)
+
+    def test_default_download_introduces_no_cloud_nan(self, tmp_path):
+        fetcher = HLSL30Fetcher()
+        item = self.make_item()
+        fmask = np.full((4, 4), 64, dtype=np.uint8)
+        fmask[0, 1] = 64 + 2  # cloud pixel
+        with self.patch_read(fetcher, fmask), patch.object(fetcher, "_sign_item", return_value=item):
+            files = fetcher.download_and_clip_bands(item, self.BBOX, tmp_path)
+        with rasterio.open(files["blue"]) as src:
+            data = src.read(1)
+        assert np.isfinite(data[0, 1])  # raw product: cloud not masked
+        assert np.isnan(data[0, 0])  # only genuine nodata is NaN
+
+    def test_mask_clouds_applies_identical_mask_to_all_reflectance(self, tmp_path):
+        fetcher = HLSL30Fetcher()
+        item = self.make_item()
+        fmask = np.full((4, 4), 64, dtype=np.uint8)
+        fmask[0, 1] = 64 + 2
+        fmask[1, 1] = 64 + 8  # shadow
+        with self.patch_read(fetcher, fmask), patch.object(fetcher, "_sign_item", return_value=item):
+            files = fetcher.download_and_clip_bands(
+                item, self.BBOX, tmp_path, mask_clouds=True
+            )
+        patterns = []
+        for band in ("blue", "green", "red", "nir08", "swir16", "swir22", "lwir11"):
+            with rasterio.open(files[band]) as src:
+                patterns.append(np.isnan(src.read(1)))
+        for pattern in patterns[1:]:
+            np.testing.assert_array_equal(pattern, patterns[0])
+        assert patterns[0][0, 1] and patterns[0][1, 1]  # cloud + shadow masked
+        with rasterio.open(files["fmask"]) as src:
+            qa = src.read(1)
+        assert np.all(np.isfinite(qa))  # QA is never NaN
+        np.testing.assert_array_equal(qa, fmask)
+
+    # -- 2. Reprojection resampling -------------------------------------
+    def test_fmask_uses_nearest_reflectance_uses_bilinear(self):
+        fetcher = HLSL30Fetcher()
+        item = self.make_item()
+        import tempfile
+
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as folder:
+            src_cog = str(Path(folder) / "src.tif")
+            with rasterio.open(
+                src_cog, "w", driver="GTiff", height=4, width=4, count=1,
+                dtype="uint8", crs="EPSG:32638", transform=self.TRANSFORM,
+            ) as dst:
+                dst.write(np.full((4, 4), 64, dtype=np.uint8), 1)
+
+            asset = Mock(href=src_cog)
+            signed = Mock(id=item.id, assets={"Fmask": asset, "B02": asset})
+
+            recorded = []
+
+            def fake_reproject(**kwargs):
+                recorded.append(kwargs["resampling"])
+
+            with patch.object(
+                pcf.Transformer, "from_crs"
+            ) as transformer, patch("rasterio.warp.reproject", side_effect=fake_reproject):
+                def fake_transform(x, y):
+                    # (min x, min y) and (max x, max y) of the ROI in UTM.
+                    return ((210000.0, 3429880.0) if x < 48.25
+                            else (210120.0, 3430000.0))
+
+                transformer.return_value.transform.side_effect = fake_transform
+                fetcher._windowed_read(signed, "Fmask", self.BBOX, 32639, is_fmask=True)
+                fetcher._windowed_read(signed, "B02", self.BBOX, 32639, is_fmask=False)
+
+        assert recorded == [Resampling.nearest, Resampling.bilinear]
+
+    # -- 2. MTL ----------------------------------------------------------
+    def test_mtl_fields(self, tmp_path):
+        fetcher = HLSL30Fetcher()
+        item = self.make_item()
+        mtl_path = fetcher._create_mtl_metadata(
+            item,
+            tmp_path,
+            mask_clouds=True,
+            roi_cloud_cover=0.05,
+        )
+        mtl = json.loads(mtl_path.read_text())
+        assert mtl["product"] == "L30"
+        assert mtl["tile"] == "39SXC"
+        assert mtl["proj:epsg"] == 32639
+        assert mtl["path"] is None and mtl["row"] is None
+        assert mtl["sun_elevation"] == pytest.approx(45.1)
+        assert mtl["sun_azimuth"] == pytest.approx(123.4)
+        assert mtl["mask_clouds"] is True
+        assert "HlsFmaskMasker" in mtl["cloud_masker"]
+        assert mtl["roi_cloud_cover"] == pytest.approx(0.05)
+        assert "MGRS" in mtl["METADATA"]["PRODUCT_METADATA"]["WRS Path"]
+
+    def test_tile_and_epsg_fallbacks_from_mpc_properties(self, tmp_path):
+        """Real MPC items expose `proj:code` and the tile inside the product ID."""
+        fetcher = HLSL30Fetcher()
+        item = self.make_item("HLS.L30.T39RTQ.2024177T071431.v2.0")
+        item.properties.pop("hls:mgrs_tile")
+        item.properties.pop("proj:epsg")
+        item.properties["proj:code"] = "EPSG:32639"
+
+        assert fetcher._tile_from_item(item) == "39RTQ"
+        assert fetcher._epsg_from_item(item) == 32639
+        mtl = json.loads(fetcher._create_mtl_metadata(item, tmp_path).read_text())
+        assert mtl["tile"] == "39RTQ"
+        assert mtl["proj:epsg"] == 32639
+
+    # -- 4. ROI cloud pre-check ------------------------------------------
+    def run_fetch(self, fetcher, items, fmask_by_id, tmp_path, **kwargs):
+        with patch.object(
+            fetcher, "_search_scenes_by_bbox", return_value=list(items)
+        ), patch.object(
+            fetcher, "_filter_full_coverage", side_effect=lambda bbox, its: its
+        ), patch.object(
+            fetcher, "_sign_item", side_effect=lambda item: item
+        ), self.patch_read(fetcher, fmask_by_id):
+            return fetcher.fetch_scenes(
+                box(*self.BBOX),
+                ("2024-06-01", "2024-06-01"),
+                str(tmp_path),
+                **kwargs,
+            )
+
+    def test_low_stac_cloud_high_roi_cloud_scene_is_rejected(self, tmp_path):
+        cloudy = self.make_item("CLOUDY", cloud=5.0)
+        clear = self.make_item("CLEAR", cloud=5.0)
+        results = self.run_fetch(
+            HLSL30Fetcher(),
+            [cloudy, clear],
+            {"CLOUDY": np.full((4, 4), 64 + 2, dtype=np.uint8),
+             "CLEAR": np.full((4, 4), 64, dtype=np.uint8)},
+            tmp_path,
+        )
+        assert [r["scene_id"] for r in results] == ["CLEAR"]
+        assert results[0]["roi_cloud_cover"] == pytest.approx(0.0)
+        assert not any("CLOUDY" in path.name for path in tmp_path.iterdir())
+
+    def test_roi_cloud_fraction_is_recorded(self, tmp_path):
+        item = self.make_item()
+        fmask = np.full((4, 4), 64, dtype=np.uint8)
+        fmask[0, 0] = 64 + 2  # 1 of 16 pixels = 6.25 %
+        results = self.run_fetch(HLSL30Fetcher(), [item], fmask, tmp_path)
+        assert results[0]["roi_cloud_cover"] == pytest.approx(1 / 16)
+        mtl = json.loads(Path(results[0]["mtl_file"]).read_text())
+        assert mtl["roi_cloud_cover"] == pytest.approx(1 / 16)
+        assert mtl["mask_clouds"] is False
+
+    def test_threshold_override_rejects_15_percent(self, tmp_path):
+        item = self.make_item()
+        # 3 of 20 pixels = 15 % ROI cloud.
+        fmask = np.full((4, 5), 64, dtype=np.uint8)
+        fmask.flat[:3] = 64 + 2
+        results = self.run_fetch(HLSL30Fetcher(), [item], fmask, tmp_path)
+        assert results[0]["roi_cloud_cover"] == pytest.approx(0.15)
+
+        strict = tmp_path / "strict"
+        strict.mkdir()
+        with pytest.raises(NoSceneFoundError, match="max_roi_cloud_cover=0.10"):
+            self.run_fetch(
+                HLSL30Fetcher(), [item], fmask, strict, max_roi_cloud_cover=0.10
+            )
+
+    def test_all_candidates_rejected_raises_no_scene_found(self, tmp_path):
+        item = self.make_item("CLOUDY", cloud=1.0)
+        with pytest.raises(NoSceneFoundError, match="max_roi_cloud_cover=0.30"):
+            self.run_fetch(
+                HLSL30Fetcher(),
+                [item],
+                np.full((4, 4), 64 + 2, dtype=np.uint8),
+                tmp_path,
+            )
+        assert not any(tmp_path.iterdir())
+
+    def test_missing_fmask_is_a_hard_error(self, tmp_path):
+        fetcher = HLSL30Fetcher()
+        item = self.make_item(with_fmask=False)
+        signed = Mock(id=item.id, assets=dict(item.assets))
+        with pytest.raises(DownloadError, match="has no Fmask asset"):
+            fetcher._download_fmask(signed, self.BBOX, tmp_path)
+        with pytest.raises(NoSceneFoundError):
+            self.run_fetch(
+                fetcher,
+                [item],
+                np.full((4, 4), 64, dtype=np.uint8),
+                tmp_path,
+            )
+
+    def test_mask_clouds_is_threaded_into_fetch_scenes(self, tmp_path):
+        item = self.make_item()
+        fmask = np.full((4, 4), 64, dtype=np.uint8)
+        fmask[0, 1] = 64 + 2
+        results = self.run_fetch(
+            HLSL30Fetcher(), [item], fmask, tmp_path, mask_clouds=True
+        )
+        mtl = json.loads(Path(results[0]["mtl_file"]).read_text())
+        assert mtl["mask_clouds"] is True
+        with rasterio.open(Path(results[0]["band_files"]["blue"])) as src:
+            assert np.isnan(src.read(1)[0, 1])
 
 
 if __name__ == "__main__":

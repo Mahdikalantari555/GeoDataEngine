@@ -362,6 +362,173 @@ class CloudMasker:
         }
 
 
+class HlsFmaskMasker:
+    """Cloud, cloud-shadow, snow/ice and fill masking for the HLS v2.0 Fmask QA band.
+
+    Bit layout — NASA HLS V2.0 User Guide, Table 9 ("Description of the bits in
+    the one-byte Quality Assessment layer") and Appendix A, also summarised at
+    https://hls.gsfc.nasa.gov/algorithms/ :
+
+        bit 0      Cirrus            reserved, NOT used in HLS V2.0
+        bit 1      Cloud             1 = cloud
+        bit 2      Adjacent to       1 = cloud/shadow dilated by HLS (5 pixels)
+                   cloud/shadow
+        bit 3      Cloud shadow      1 = cloud shadow
+        bit 4      Snow/ice          1 = snow or ice
+        bit 5      Water             1 = water
+        bits 6-7   AOT level         00 climatology, 10 low, 01 medium, 11 high
+        255        nodata/fill       all eight bits set
+
+    These are *not* the Landsat Collection-2 ``QA_PIXEL`` bit positions.  The
+    two maskers must never be used interchangeably.  Bit 0 is deliberately
+    ignored because NASA marks Cirrus "reserved, but not used in HLS V2.0".
+
+    ``create_mask`` returns True for *clear* pixels, matching
+    :class:`CloudMasker`.  HLS already dilates cloud/shadow by five pixels
+    (bit 2), so ``dilate_pixels`` defaults to 0.  ``include_snow`` defaults to
+    True because the ROI cloud-cover filter counts snow/ice as flagged pixels;
+    ``include_water`` defaults to True (water is clear), as in ``CloudMasker``.
+    """
+
+    #: Source of the bit map, recorded in MTL.json provenance.
+    MASKER_VERSION = "HlsFmaskMasker-hls-v2.0"
+
+    FMASK_CIRRUS_BIT = 0  # reserved, not used in HLS V2.0 — intentionally ignored
+    FMASK_CLOUD_BIT = 1
+    FMASK_ADJACENT_BIT = 2
+    FMASK_SHADOW_BIT = 3
+    FMASK_SNOW_BIT = 4
+    FMASK_WATER_BIT = 5
+    FMASK_AOT_LOW_BIT = 6
+    FMASK_AOT_HIGH_BIT = 7
+    FMASK_NODATA = 255
+
+    def __init__(
+        self,
+        dilate_pixels: int = 0,
+        include_snow: bool = True,
+        include_water: bool = True,
+    ) -> None:
+        self.dilate_pixels = int(dilate_pixels)
+        self.include_snow = bool(include_snow)
+        self.include_water = bool(include_water)
+
+    def create_mask(self, fmask: xr.DataArray | np.ndarray) -> xr.DataArray:
+        """Return a boolean mask: True = clear, False = cloud/shadow/snow/fill.
+
+        The HLS AOT bits (6-7) are informational only and never affect the mask.
+        """
+        if fmask is None:
+            raise CloudMaskerError("Fmask band is required")
+
+        if isinstance(fmask, xr.DataArray):
+            values = fmask.values
+            coords, dims = fmask.coords, fmask.dims
+        else:
+            values = np.asarray(fmask)
+            coords, dims = None, None
+
+        # HLS Fmask is uint8; promote before shifting to avoid wrap-around.
+        values = values.astype(np.uint16, copy=False)
+
+        cloud = ((values >> self.FMASK_CLOUD_BIT) & 1) == 1
+        adjacent = ((values >> self.FMASK_ADJACENT_BIT) & 1) == 1
+        shadow = ((values >> self.FMASK_SHADOW_BIT) & 1) == 1
+        snow = ((values >> self.FMASK_SNOW_BIT) & 1) == 1
+        water = ((values >> self.FMASK_WATER_BIT) & 1) == 1
+        nodata = values == self.FMASK_NODATA
+
+        # Cloud, its HLS dilation, shadow and fill are always flagged.  Bit 0
+        # (cirrus) is reserved in V2.0 and is deliberately not consulted.
+        bad = cloud | adjacent | shadow | nodata
+        bad = (bad | snow) if self.include_snow else (bad & ~snow)
+        if not self.include_water:
+            bad = bad | water
+
+        clear = ~bad
+        if self.dilate_pixels > 0:
+            clear = self._dilate_mask(clear, self.dilate_pixels)
+
+        if coords is not None:
+            return xr.DataArray(clear, coords=coords, dims=dims)
+        return xr.DataArray(clear)
+
+    def roi_cloud_fraction(self, fmask: xr.DataArray | np.ndarray) -> float:
+        """Fraction (0–1) of ROI pixels flagged by :meth:`create_mask`.
+
+        This is the value compared against ``max_roi_cloud_cover``; it is
+        measured on the ROI-clipped Fmask, never on STAC ``eo:cloud_cover``.
+        """
+        clear = np.asarray(self.create_mask(fmask))
+        if clear.size == 0:
+            raise CloudMaskerError("Fmask band is empty")
+        return float(1.0 - np.count_nonzero(clear) / clear.size)
+
+    def compute_cloud_coverage(self, cube: DataCube | xr.DataArray | np.ndarray) -> float:
+        """Cloud cover as a percentage (0–100), mirroring ``CloudMasker``.
+
+        A :class:`DataCube` is inspected through its ``fmask`` band; passing an
+        array directly is supported for callers that already clipped the QA.
+        """
+        if isinstance(cube, DataCube):
+            fmask = cube.get("fmask")
+            if fmask is None:
+                raise CloudMaskerError("fmask band not found in DataCube")
+        else:
+            fmask = cube
+        return self.roi_cloud_fraction(fmask) * 100.0
+
+    def apply_mask(
+        self,
+        cube: DataCube,
+        mask: xr.DataArray,
+        fill_value: float = np.nan,
+    ) -> DataCube:
+        """Apply a clear-pixel mask to every band of a :class:`DataCube`."""
+        if tuple(mask.shape) != (cube.y_dim, cube.x_dim):
+            raise CloudMaskerError(
+                f"Mask shape {mask.shape} doesn't match cube shape "
+                f"({cube.y_dim}, {cube.x_dim})"
+            )
+
+        masked_cube = DataCube()
+        masked_cube.crs = cube.crs
+        masked_cube.transform = cube.transform
+        masked_cube.acquisition_time = cube.acquisition_time
+        masked_cube.metadata = cube.metadata.copy()
+        for band_name, band_data in cube.data.items():
+            if band_name == "fmask":
+                # The QA layer is provenance: never turn its integer flags into NaN.
+                masked_cube.add(band_name, band_data)
+            elif isinstance(band_data, xr.DataArray):
+                masked_cube.add(band_name, band_data.where(mask, other=fill_value))
+            else:
+                masked_cube.add(band_name, band_data)
+        return masked_cube
+
+    def _dilate_mask(self, clear: np.ndarray, iterations: int) -> np.ndarray:
+        """Dilate the flagged region (the inverse of ``clear``) by 3x3 steps."""
+        if iterations <= 0:
+            return clear
+        flagged = ~np.asarray(clear, dtype=bool)
+        try:
+            from scipy.ndimage import binary_dilation
+
+            dilated = binary_dilation(
+                flagged, structure=np.ones((3, 3), dtype=bool), iterations=iterations
+            )
+        except ImportError:
+            dilated = flagged.copy()
+            for _ in range(iterations):
+                nxt = dilated.copy()
+                nxt[1:, :] |= dilated[:-1, :]
+                nxt[:-1, :] |= dilated[1:, :]
+                nxt[:, 1:] |= dilated[:, :-1]
+                nxt[:, :-1] |= dilated[:, 1:]
+                dilated = nxt
+        return ~dilated
+
+
 def create_cloud_mask(
     qa_pixel: xr.DataArray | np.ndarray,
     cloud_confidence: int = CloudMasker.CONFIDENCE_MEDIUM,

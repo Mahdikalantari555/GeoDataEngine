@@ -43,6 +43,8 @@ POLL_INTERVAL_MS = 120
 
 LANDSAT_BANDS = "blue, green, red, nir08, swir16, swir22, lwir11, qa_pixel"
 SENTINEL_BANDS = "blue (B02), green (B03), red (B04), nir08 (B08)"
+HLS_L30_BANDS = "blue (B02), green (B03), red (B04), nir08 (B05), swir16 (B06), swir22 (B07), lwir11 (B10), fmask"
+HLS_S30_BANDS = "blue (B02), green (B03), red (B04), nir08 (B08), swir16 (B11), swir22 (B12), fmask"
 
 
 # ---------------------------------------------------------------------------
@@ -138,6 +140,8 @@ class DesktopApp:
         self.cancel_button: Any = None
         self.output_entry: Any = None
         self.bands_label: Any = None
+        self.mask_clouds_var: Any = None
+        self.mask_clouds_check: Any = None
         self.log_text: Any = None
         self.scene_listbox: Any = None
         self.index_vars: dict[str, Any] = {}
@@ -322,10 +326,20 @@ class DesktopApp:
         bands_info = (
             f"Downloaded bands (complete set, no per-band selection)\n"
             f"  Landsat 8/9 : {LANDSAT_BANDS}\n"
-            f"  Sentinel-2  : {SENTINEL_BANDS}"
+            f"  Sentinel-2  : {SENTINEL_BANDS}\n"
+            f"  HLS-L30     : {HLS_L30_BANDS}\n"
+            f"  HLS-S30     : {HLS_S30_BANDS}"
         )
         self.bands_label = self.tk.Label(head, text=bands_info, justify="left")
         self.bands_label.grid(row=1, column=0, columnspan=3, sticky="w", padx=6, pady=4)
+
+        self.mask_clouds_var = self.tk.BooleanVar(value=False)
+        self.mask_clouds_check = self.tk.Checkbutton(
+            head,
+            text="Mask clouds (HLS only — default off keeps raw reflectance)",
+            variable=self.mask_clouds_var,
+        )
+        self.mask_clouds_check.grid(row=2, column=0, columnspan=3, sticky="w", padx=6, pady=4)
 
         actions = self.tk.Frame(tab)
         actions.pack(fill="x", padx=10, pady=4)
@@ -506,6 +520,8 @@ class DesktopApp:
         self._set_entry(self.settings_end_entry, cfg.end_date)
         self._set_entry(self.settings_cloud_entry, cfg.cloud_threshold)
         self._set_entry(self.settings_coverage_entry, cfg.min_coverage_ratio)
+        if self.mask_clouds_var is not None:
+            self.mask_clouds_var.set(bool(cfg.mask_clouds))
         self._set_combobox(self.satellite_box, cfg.satellite)
         self._set_combobox(self.sort_box, cfg.sort_by)
         self._set_combobox(self.preset_box, cfg.preset)
@@ -533,6 +549,8 @@ class DesktopApp:
         cfg.min_coverage_ratio = self._as_float(
             self._entry_value(self.coverage_entry), cfg.min_coverage_ratio
         )
+        if self.mask_clouds_var is not None:
+            cfg.mask_clouds = bool(self.mask_clouds_var.get())
         cfg.satellite = self._combobox_value(self.satellite_box, cfg.satellite)
         cfg.sort_by = self._combobox_value(self.sort_box, cfg.sort_by)
         cfg.output_dir = (

@@ -118,6 +118,32 @@ class TestGeoJSON:
         assert -180 <= minx <= 180 and -90 <= miny <= 90
         assert maxx > minx and maxy > miny
 
+    def test_extent_fixture_is_one_valid_polygon(self):
+        """``sample/Extent.geojson`` is the Khuzestan ROI used by the HLS tests."""
+        from pathlib import Path
+
+        from shapely.geometry import shape
+
+        extent = Path(__file__).resolve().parents[2] / "sample" / "Extent.geojson"
+        assert extent.is_file()
+
+        roi = load_roi(extent)
+        assert roi.feature_count == 1
+        assert roi.geometry["type"] == "Polygon"
+
+        polygon = shape(roi.geometry)
+        assert polygon.is_valid
+        assert not polygon.is_empty
+        assert polygon.area > 0
+
+        # The Khuzestan sugarcane ROI: lon ~48.2–48.4, lat ~30.96–31.10.
+        minx, miny, maxx, maxy = roi.bounds
+        assert 48.2 <= minx <= 48.4
+        assert 48.2 <= maxx <= 48.4
+        assert 30.96 <= miny <= 31.10
+        assert 30.96 <= maxy <= 31.10
+        assert maxx > minx and maxy > miny
+
 
 class TestShapefile:
     def test_converts_to_geojson_in_memory(self, shapefile_path):

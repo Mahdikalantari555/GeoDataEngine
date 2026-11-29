@@ -8,7 +8,10 @@ indices, and (optionally) run the METRIC ETa presets.
 - **Search** — STAC search for Landsat 8/9 and Sentinel-2; only scenes that
   cover the region of interest are listed.
 - **Download** — every required band of a selected scene, clipped to the ROI,
-  into `<output>/scenes/<scene>/` with an `MTL.json`.
+  into `<output>/scenes/<scene>/` with an `MTL.json`. Choose GeoTIFF or Zarr
+  output and a compression profile (`fast`/`default`/`maximum`) in the Download
+  tab; both preserve pixel values, dtype and nodata exactly. The ROI is saved
+  as `roi.geojson.gz` next to the scenes.
 - **Indices** — NDVI, EVI, SAVI, NDWI on the light stack, plus OPTRAM for
   Sentinel-2; METRIC presets (`minimal`/`standard`/`full`) once full processing
   is enabled.

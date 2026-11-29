@@ -18,13 +18,25 @@ import xarray as xr
 
 from data_engine.calibration.dt_calibration import CalibrationResult
 from data_engine.core.datacube import DataCube
+from data_engine.io.compression import CompressionSettings, gdal_creation_options
+
+
+def _geotiff_options(codec: str | None, data: np.ndarray) -> dict[str, Any]:
+    """Resolve GeoTIFF creation options from the shared compression policy.
+
+    ``codec`` is the caller's explicit override; ``None`` selects the policy
+    default (ZSTD with a dtype-aware predictor, DEFLATE where ZSTD is absent).
+    Lossy codecs are rejected by ``CompressionSettings``.
+    """
+    settings = CompressionSettings(compression=codec) if codec else CompressionSettings()
+    return gdal_creation_options(np.asarray(data), settings)
 
 
 def write_geotiff(
     path: str,
     data: np.ndarray | xr.DataArray,
     cube: DataCube,
-    compression: str = "LZW",
+    compression: str | None = None,
     nodata: float = np.nan,
     dtype: str | None = None
 ) -> None:
@@ -48,9 +60,10 @@ def write_geotiff(
 
     height, width = data.shape
 
+    options = _geotiff_options(compression, data.astype(dtype))
     with rasterio.open(
         path, 'w', driver='GTiff', height=height, width=width, count=1,
-        dtype=dtype, crs=crs, transform=transform, compress=compression, nodata=nodata_value
+        dtype=dtype, crs=crs, transform=transform, nodata=nodata_value, **options
     ) as dst:
         dst.write(data.astype(dtype), 1)
         dst.update_tags(
@@ -66,7 +79,7 @@ def write_rgb_geotiff(
     green: np.ndarray,
     blue: np.ndarray,
     cube: DataCube,
-    compression: str = "LZW",
+    compression: str | None = None,
     stretch_percentiles: tuple = (2, 98)
 ) -> None:
     """Write 3-band RGB GeoTIFF with CRS and transform from DataCube."""
@@ -92,13 +105,17 @@ def write_rgb_geotiff(
         stretched = np.where(np.isnan(band_data), 0, stretched)
         return (stretched * 255).astype(np.uint8)
 
+    red_stretched = stretch_band(red, *stretch_percentiles)
+    green_stretched = stretch_band(green, *stretch_percentiles)
+    blue_stretched = stretch_band(blue, *stretch_percentiles)
+    options = _geotiff_options(compression, red_stretched)
     with rasterio.open(
         path, 'w', driver='GTiff', height=height, width=width, count=3,
-        dtype='uint8', crs=crs, transform=transform, compress=compression, photometric='RGB'
+        dtype='uint8', crs=crs, transform=transform, photometric='RGB', **options
     ) as dst:
-        dst.write(stretch_band(red, *stretch_percentiles), 1)
-        dst.write(stretch_band(green, *stretch_percentiles), 2)
-        dst.write(stretch_band(blue, *stretch_percentiles), 3)
+        dst.write(red_stretched, 1)
+        dst.write(green_stretched, 2)
+        dst.write(blue_stretched, 3)
         dst.set_band_description(1, 'Red')
         dst.set_band_description(2, 'Green')
         dst.set_band_description(3, 'Blue')
@@ -114,7 +131,7 @@ def write_multiband_geotiff(
     path: str,
     bands_dict: dict[str, np.ndarray],
     cube: DataCube,
-    compression: str = "LZW"
+    compression: str | None = None
 ) -> None:
     """Write multi-band GeoTIFF with all ET products."""
     dtypes = [arr.dtype for arr in bands_dict.values()]
@@ -133,9 +150,11 @@ def write_multiband_geotiff(
     height, width = shapes[0]
     count = len(bands_dict)
 
+    first_band = np.asarray(next(iter(bands_dict.values()))).astype(dtype)
+    options = _geotiff_options(compression, first_band)
     with rasterio.open(
         path, 'w', driver='GTiff', height=height, width=width, count=count,
-        dtype=dtype, crs=crs, transform=transform, compress=compression
+        dtype=dtype, crs=crs, transform=transform, **options
     ) as dst:
         for idx, (band_name, data) in enumerate(bands_dict.items(), start=1):
             dst.write(np.where(np.isnan(data), -9999.0, data).astype(dtype), idx)
@@ -375,13 +394,14 @@ class OutputWriter:
     def __init__(
         self,
         output_dir: str = ".",
-        compression: str = "LZW",
+        compression: str | None = None,
         nodata: float = np.nan,
         output_products: list | None = None,
         output_categories: list | None = None,
         aoi_name: str = "AOI"
     ):
         self.output_dir = Path(output_dir)
+        # None selects the shared lossless compression policy (ZSTD by default).
         self.compression = compression
         self.nodata = nodata
         self.output_files = []

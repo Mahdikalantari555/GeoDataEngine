@@ -163,13 +163,20 @@ class FakeCombobox(FakeWidget):
     def __init__(self, toolkit: FakeToolkit, master: Any = None, **kwargs: Any) -> None:
         super().__init__(toolkit, master, **kwargs)
         self.values: list[str] = list(kwargs.get("values") or [])
+        self.variable = kwargs.get("textvariable")
         self._value = str(kwargs.get("value", ""))
+        if self.variable is not None:
+            self._value = str(self.variable.get())
 
     def get(self) -> str:
+        if self.variable is not None:
+            return str(self.variable.get())
         return self._value
 
     def set(self, value: Any) -> None:
         self._value = str(value)
+        if self.variable is not None:
+            self.variable.set(self._value)
 
     def current(self) -> int:
         try:

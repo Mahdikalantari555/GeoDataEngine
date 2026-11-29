@@ -31,8 +31,10 @@ from tenacity import (
 from .compression import (
     CompressionSettings,
     create_geotiff,
+    gdal_warp_creation_options,
     normalize_output_format,
     normalize_profile,
+    write_roi_sidecar,
     write_zarr_scene,
 )
 from .errors import (
@@ -270,9 +272,25 @@ class PlanetaryComputerLandsatFetcher:
         )
 
     @staticmethod
+    def _write_roi_sidecar(output_dir: Path, roi_geometry: dict | BaseGeometry) -> None:
+        """Store the ROI used for the download as a gzip-compressed GeoJSON file.
+
+        Fails are non-fatal: the sidecar is provenance metadata, not scene data.
+        """
+        try:
+            if isinstance(roi_geometry, dict):
+                payload = roi_geometry
+            else:
+                from shapely.geometry import mapping
+
+                payload = mapping(roi_geometry)
+            write_roi_sidecar(output_dir, payload)
+        except Exception as exc:
+            logger.warning("Could not write compressed ROI sidecar: %s", exc)
+
+    @staticmethod
     def _cleanup_scene_files(scene_dir: Path) -> None:
         """Remove partial GeoTIFF/Zarr outputs of a rejected scene."""
-        import contextlib
         import shutil
 
         for path in scene_dir.glob("*.tif"):
@@ -484,6 +502,7 @@ class PlanetaryComputerLandsatFetcher:
                 f"Tried {len(full_coverage_items)} scene(s) but all had coverage < {min_coverage_ratio * 100:.0f}%"
             )
 
+        self._write_roi_sidecar(output_path, roi_geometry)
         return results
 
     def _find_existing_scene(self, scene_dir: Path) -> tuple[dict[str, Path], Path] | None:
@@ -500,7 +519,7 @@ class PlanetaryComputerLandsatFetcher:
         """
         if not scene_dir.is_dir():
             return None
-        mtl_candidates = list(scene_dir.glob("MTL*.json")) + list(scene_dir.glob("*.json"))
+        mtl_candidates = list(scene_dir.glob("MTL*.json"))
         if not mtl_candidates:
             return None
 
@@ -808,7 +827,7 @@ class PlanetaryComputerLandsatFetcher:
                 logger.warning(f"Failed to download band {asset_key}: {e}")
                 continue
 
-        if not downloaded_files:
+        if not downloaded_files and not arrays:
             raise DownloadError(f"No bands could be downloaded for {item.id}")
 
         return self._finish_bands(
@@ -1343,6 +1362,10 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
         sort_by: str = "date",
         min_coverage_ratio: float = 0.55,
         selected_ids: list[str] | None = None,
+        output_format: str | None = None,
+        compression_profile: str | None = None,
+        zarr_format: int | None = None,
+        zarr_layout: str | None = None,
     ) -> list[dict]:
         """Fetch and download Sentinel-2 scenes from Planetary Computer.
 
@@ -1362,6 +1385,8 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
         Returns:
             List of scene metadata dicts.
         """
+        settings = self._settings(output_format, compression_profile, zarr_format, zarr_layout)
+
         roi_geometry = self._normalize_geometry(roi_geometry)
         roi_bbox = list(roi_geometry.bounds)
         start_date, end_date = self._normalize_dates(date_range)
@@ -1399,6 +1424,7 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
             try:
                 downloaded_files = self.download_and_clip_bands(
                     item, roi_bbox, scene_dir, resolution, min_coverage_ratio,
+                    settings=settings,
                 )
             except DownloadError as e:
                 logger.warning(f"Skipping scene {item.id}: {e}")
@@ -1421,6 +1447,7 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
                 f"No Sentinel-2 scenes with sufficient coverage. "
                 f"Tried {len(full_coverage_items)} scene(s)."
             )
+        self._write_roi_sidecar(output_path, roi_geometry)
         return results
 
 
@@ -1640,7 +1667,18 @@ class HLSPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
 
             clear = np.asarray(HlsFmaskMasker().create_mask(fmask_data))
 
-        downloaded_files: dict[str, Path] = {"fmask": fmask_path}
+        arrays: dict[str, np.ndarray] = {"fmask": fmask_data}
+        grid: dict[str, Any] = {
+            "crs": fmask_grid["crs"] if fmask_grid else None,
+            "transform": fmask_grid["transform"] if fmask_grid else None,
+            "nodata": {"fmask": HLS_FMASK_NODATA},
+        }
+        downloaded_files: dict[str, Path] = {}
+        if settings.output_format != "zarr":
+            downloaded_files["fmask"] = fmask_path
+        red_data: np.ndarray | None = None
+        red_nodata: float | None = np.nan
+
         for band in self.bands:
             if band == "fmask":
                 continue
@@ -1676,44 +1714,28 @@ class HLSPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
             if clear is not None:
                 data[~clear] = np.nan
 
-            out_path = output_dir / f"{band}.tif"
-            with rasterio.open(
-                out_path,
-                "w",
-                driver="GTiff",
-                height=data.shape[0],
-                width=data.shape[1],
-                count=1,
-                dtype="float32",
-                crs=crs,
-                transform=transform,
-                compress="lzw",
-                nodata=np.nan,
-            ) as dst:
-                dst.write(data, 1)
-            downloaded_files[band] = out_path
+            grid["crs"] = crs
+            grid["transform"] = transform
+            grid["nodata"][band] = np.nan
+            if settings.output_format == "zarr":
+                arrays[band] = data
+            else:
+                out_path = create_geotiff(
+                    output_dir / f"{band}.tif", data,
+                    crs=crs, transform=transform, nodata=np.nan, settings=settings,
+                )
+                downloaded_files[band] = out_path
+            if band == "red":
+                red_data, red_nodata = data, np.nan
 
-        if len(downloaded_files) <= 1:
+        if len(arrays if settings.output_format == "zarr" else downloaded_files) <= 1:
             raise DownloadError(f"No HLS reflectance bands could be downloaded for {item.id}")
 
-        # Coverage check mirrors the Landsat/Sentinel behaviour, but on the
-        # scaled float reflectance (NaN is the nodata marker).
-        red_path = downloaded_files.get("red")
-        if red_path is not None:
-            with rasterio.open(red_path) as src:
-                arr = src.read(1)
-                valid = np.isfinite(arr) & (arr > 0)
-                ratio = float(np.count_nonzero(valid)) / valid.size if valid.size else 0.0
-            logger.info("Valid coverage for %s: %.3f", item.id, ratio)
-            if ratio < min_coverage_ratio:
-                for path in downloaded_files.values():
-                    path.unlink(missing_ok=True)
-                raise DownloadError(
-                    f"Scene {item.id} has insufficient valid pixel coverage "
-                    f"({ratio:.1%} < {min_coverage_ratio:.1%})"
-                )
-
-        return downloaded_files
+        return self._finish_bands(
+            output_dir, downloaded_files, settings=settings, item_id=item.id,
+            min_coverage_ratio=min_coverage_ratio, red_data=red_data,
+            red_nodata=red_nodata, arrays=arrays, grid=grid,
+        )
 
     # -- metadata --------------------------------------------------------
     @staticmethod
@@ -1857,6 +1879,10 @@ class HLSPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
         selected_ids: list[str] | None = None,
         mask_clouds: bool = False,
         max_roi_cloud_cover: float | None = None,
+        output_format: str | None = None,
+        compression_profile: str | None = None,
+        zarr_format: int | None = None,
+        zarr_layout: str | None = None,
     ) -> list[dict]:
         """Download HLS scenes whose *ROI* cloud cover is below the limit.
 
@@ -1874,6 +1900,8 @@ class HLSPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
         )
         if not 0.0 <= threshold <= 1.0:
             raise ValueError("max_roi_cloud_cover must be a fraction in [0, 1]")
+
+        settings = self._settings(output_format, compression_profile, zarr_format, zarr_layout)
 
         roi_geometry = self._normalize_geometry(roi_geometry)
         roi_bbox = list(roi_geometry.bounds)
@@ -1945,7 +1973,7 @@ class HLSPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
                 # Fmask first: no reflectance band is fetched until the ROI
                 # cloud fraction is known.
                 _fmask_path, fmask_data, fmask_grid = self._download_fmask(
-                    signed_item, roi_bbox, scene_dir, resolution
+                    signed_item, roi_bbox, scene_dir, resolution, settings=settings
                 )
                 roi_fraction = masker.roi_cloud_fraction(fmask_data)
                 if roi_fraction > threshold:
@@ -1974,6 +2002,7 @@ class HLSPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
                     fmask_data=fmask_data,
                     fmask_grid=fmask_grid,
                     mask_clouds=mask_clouds,
+                    settings=settings,
                 )
             except DownloadError as e:
                 logger.warning("Skipping HLS scene %s: %s", item.id, e)
@@ -2010,6 +2039,7 @@ class HLSPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
                 f"No HLS scenes with ROI cloud cover <= {threshold:.0%}. "
                 f"Tried {len(candidates)} candidate(s) with max_roi_cloud_cover={threshold:.2f}"
             )
+        self._write_roi_sidecar(output_path, roi_geometry)
         return results
 
 
@@ -2191,12 +2221,14 @@ class Sentinel1PlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
         output_dir: Path,
         resolution: float = 10.0,
         min_coverage_ratio: float = 0.55,
+        settings: CompressionSettings | None = None,
     ) -> dict[str, Path]:
         """Warp each polarisation to UTM, clipped to ``bbox``.
 
         Writes ``<polarisation>.tif`` (for example ``vv.tif``) so the scene
         folder reads the same way as an optical one.
         """
+        settings = settings or CompressionSettings()
         gdal = _configure_gdal_http()
 
         try:
@@ -2242,7 +2274,9 @@ class Sentinel1PlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
                     dstNodata=SENTINEL1_NODATA,
                     # TPS is what makes the GCP geolocation usable; see class docs.
                     tps=True,
-                    creationOptions=["COMPRESS=LZW", "TILED=YES"],
+                    creationOptions=gdal_warp_creation_options(
+                        settings, dtype=np.uint16
+                    ),
                 )
             except Exception as exc:
                 logger.warning(f"Failed to download band {asset_key}: {exc}")
@@ -2260,7 +2294,31 @@ class Sentinel1PlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
             raise DownloadError(f"No bands could be downloaded for {item.id}")
 
         self._check_coverage(list(downloaded.values())[0], item.id, min_coverage_ratio)
+        if settings.output_format == "zarr":
+            return self._warped_to_zarr(output_dir, downloaded, settings)
         return downloaded
+
+    @staticmethod
+    def _warped_to_zarr(
+        output_dir: Path, downloaded: dict[str, Path], settings: CompressionSettings
+    ) -> dict[str, Path]:
+        """Re-encode the GDAL-warped polarisations as a Zarr store."""
+        arrays: dict[str, np.ndarray] = {}
+        nodata: dict[str, Any] = {}
+        grid: dict[str, Any] = {"crs": None, "transform": None}
+        for name, path in downloaded.items():
+            with rasterio.open(path) as src:
+                arrays[name] = src.read(1)
+                grid["crs"], grid["transform"] = src.crs, src.transform
+                nodata[name] = src.nodata if src.nodata is not None else SENTINEL1_NODATA
+        store = "scene.zip" if settings.zarr_layout == "zip" else "scene.zarr"
+        files = write_zarr_scene(
+            output_dir / store, arrays, crs=grid["crs"],
+            transform=grid["transform"], nodata=nodata, settings=settings,
+        )
+        for path in downloaded.values():
+            path.unlink(missing_ok=True)
+        return files
 
     def _check_coverage(
         self, band_path: Path, item_id: str, min_coverage_ratio: float
@@ -2310,9 +2368,29 @@ class Sentinel1PlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
         """
         if not scene_dir.is_dir():
             return None
-        mtl_candidates = list(scene_dir.glob("MTL*.json")) + list(scene_dir.glob("*.json"))
+        mtl_candidates = [p for p in scene_dir.glob("MTL*.json")]
         if not mtl_candidates:
             return None
+
+        index_path = scene_dir / "bands.json"
+        if index_path.is_file():
+            try:
+                index = json.loads(index_path.read_text(encoding="utf-8"))
+                store = scene_dir / index["store"]
+            except (OSError, ValueError, KeyError):
+                return None
+            if not store.exists():
+                return None
+            names = set(index.get("bands", {}))
+            bands = {
+                name: Path(index["bands"][name])
+                for name in self.bands
+                if name in names
+            }
+            if not bands:
+                return None
+            return bands, mtl_candidates[0]
+
         bands = {
             path.stem: path
             for path in sorted(scene_dir.glob("*.tif"))
@@ -2390,8 +2468,14 @@ class Sentinel1PlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
         sort_by: str = "date",
         min_coverage_ratio: float = 0.55,
         selected_ids: list[str] | None = None,
+        output_format: str | None = None,
+        compression_profile: str | None = None,
+        zarr_format: int | None = None,
+        zarr_layout: str | None = None,
     ) -> list[dict]:
         """Search, then download every selected GRD scene clipped to the ROI."""
+        settings = self._settings(output_format, compression_profile, zarr_format, zarr_layout)
+
         roi_geometry = self._normalize_geometry(roi_geometry)
         roi_bbox = list(roi_geometry.bounds)
         start_date, end_date = self._normalize_dates(date_range)
@@ -2437,11 +2521,11 @@ class Sentinel1PlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
                         scene_dir,
                         resolution or self.resolution,
                         min_coverage_ratio,
+                        settings=settings,
                     )
                 except DownloadError as exc:
                     logger.warning(f"Skipping scene {item.id}: {exc}")
-                    for stale in scene_dir.glob("*.tif"):
-                        stale.unlink(missing_ok=True)
+                    self._cleanup_scene_files(scene_dir)
                     continue
                 mtl_path = self._create_mtl_metadata(item, scene_dir)
 
@@ -2464,6 +2548,7 @@ class Sentinel1PlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
                 "No Sentinel-1 scenes with sufficient coverage. "
                 f"Tried {len(candidates)} scene(s)."
             )
+        self._write_roi_sidecar(output_path, roi_geometry)
         return results
 
 
@@ -2523,12 +2608,14 @@ class Sentinel1RtcPlanetaryComputerFetcher(Sentinel1PlanetaryComputerFetcher):
         output_dir: Path,
         resolution: float = 10.0,
         min_coverage_ratio: float = 0.55,
+        settings: CompressionSettings | None = None,
     ) -> dict[str, Path]:
         """Windowed-clip each polarisation to ``bbox`` — no GCP warp.
 
         Writes ``<polarisation>.tif`` (float32 linear gamma-0) so the scene
         folder reads the same way as a GRD/optical one.
         """
+        settings = settings or CompressionSettings()
         gdal = _configure_gdal_http()
 
         try:
@@ -2575,7 +2662,9 @@ class Sentinel1RtcPlanetaryComputerFetcher(Sentinel1PlanetaryComputerFetcher):
                     dstNodata=SENTINEL1_NODATA,
                     # RTC COGs are already terrain corrected and projected;
                     # this is a plain reprojection, not a GCP geolocation.
-                    creationOptions=["COMPRESS=LZW", "TILED=YES"],
+                    creationOptions=gdal_warp_creation_options(
+                        settings, dtype=np.float32
+                    ),
                 )
             except Exception as exc:
                 logger.warning(f"Failed to download band {asset_key}: {exc}")
@@ -2593,6 +2682,8 @@ class Sentinel1RtcPlanetaryComputerFetcher(Sentinel1PlanetaryComputerFetcher):
             raise DownloadError(f"No bands could be downloaded for {item.id}")
 
         self._check_coverage(list(downloaded.values())[0], item.id, min_coverage_ratio)
+        if settings.output_format == "zarr":
+            return self._warped_to_zarr(output_dir, downloaded, settings)
         return downloaded
 
     # -- metadata ------------------------------------------------------

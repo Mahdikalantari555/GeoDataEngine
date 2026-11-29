@@ -101,14 +101,42 @@ class SceneInfo:
 # ----------------------------------------------------------------------------
 # Discovery
 # ----------------------------------------------------------------------------
+ZARR_INDEX_FILENAME = "bands.json"
+
+
+def zarr_band_index(scene_dir: Path | str) -> dict[str, Any] | None:
+    """Return the ``bands.json`` index of a Zarr scene, when present."""
+    path = Path(scene_dir) / ZARR_INDEX_FILENAME
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 def discover_bands(scene_dir: Path | str) -> dict[str, Path]:
-    """Map internal band names to the GeoTIFFs inside ``scene_dir``."""
+    """Map internal band names to band files inside ``scene_dir``.
+
+    GeoTIFF scenes are discovered by ``*.tif``; Zarr scenes expose logical
+    band paths (``scene.zarr/red``) through a ``bands.json`` sidecar.  Those
+    paths are not files, so :func:`_read_band` resolves them through the
+    engine's compression helpers instead of opening them with rasterio.
+    """
     scene_dir = Path(scene_dir)
     if not scene_dir.is_dir():
         raise SceneIndexError(f"Scene directory does not exist: {scene_dir}")
     bands: dict[str, Path] = {}
     for path in sorted(scene_dir.glob("*.tif")):
         bands.setdefault(path.stem.lower(), path)
+    index = zarr_band_index(scene_dir)
+    if index is not None:
+        for name, logical in (index.get("bands") or {}).items():
+            candidate = Path(str(logical))
+            if not candidate.is_absolute():
+                candidate = scene_dir / candidate
+            bands.setdefault(str(name).lower(), candidate)
     return bands
 
 
@@ -162,7 +190,7 @@ def list_scenes(scenes_root: Path | str) -> list[SceneInfo]:
         return []
     scenes: list[SceneInfo] = []
     for sub in sorted(p for p in scenes_root.iterdir() if p.is_dir()):
-        if any(sub.glob("*.tif")):
+        if any(sub.glob("*.tif")) or zarr_band_index(sub) is not None:
             scenes.append(scene_from_directory(sub))
     return scenes
 
@@ -271,10 +299,84 @@ def compute_index(
 # ----------------------------------------------------------------------------
 # Raster IO
 # ----------------------------------------------------------------------------
+def _zarr_band_target(path: Path) -> tuple[Path, str] | None:
+    """Locate the scene folder and band name for a logical Zarr band path."""
+    candidate = Path(path)
+    for directory in candidate.parents:
+        if zarr_band_index(directory) is not None:
+            return directory, candidate.name
+    return None
+
+
+def _read_zarr_band(scene_dir: Path, band: str) -> tuple[Any, dict[str, Any]]:
+    """Read a Zarr band through the engine, normalizing nodata to NaN."""
+    import numpy as np  # noqa: PLC0415
+
+    try:
+        from data_engine.io import compression  # noqa: PLC0415
+    except ImportError as exc:
+        raise SceneIndexError(
+            f"Cannot read Zarr band '{band}' from {scene_dir}: the engine's "
+            "compression support is unavailable. Install the engine dependencies "
+            "or download the scene with --format geotiff."
+        ) from exc
+
+    try:
+        # ``read_band`` understands both directory and single-file Zarr stores;
+        # ``materialize_geotiff`` is available for consumers that require a
+        # real GeoTIFF path (e.g. the METRIC pipeline).
+        data = compression.read_band(scene_dir, band)
+    except Exception as exc:
+        raise SceneIndexError(
+            f"Cannot read Zarr band '{band}' from {scene_dir}: {exc}"
+        ) from exc
+
+    array = np.asarray(data.array)
+    if array.ndim > 2:
+        array = np.squeeze(array)
+    if array.ndim != 2:
+        raise SceneIndexError(
+            f"Zarr band '{band}' in {scene_dir} has shape {array.shape}, expected 2-D"
+        )
+    values = np.asarray(array, dtype=np.float64)
+    nodata = data.nodata
+    try:
+        numeric_nodata = (
+            nodata is not None and np.isscalar(nodata) and bool(np.isfinite(nodata))
+        )
+    except (TypeError, ValueError):  # pragma: no cover - malformed store metadata
+        numeric_nodata = False
+    if numeric_nodata:
+        values = np.where(values == float(nodata), np.nan, values)
+    profile = {
+        "crs": data.crs,
+        "transform": data.transform,
+        "width": values.shape[1],
+        "height": values.shape[0],
+        "nodata": nodata,
+    }
+    return values, profile
+
+
 def _read_band(path: Path) -> tuple[Any, dict[str, Any]]:
-    """Read a single band as float64 with nodata mapped to NaN."""
+    """Read a single band as float64 with nodata mapped to NaN.
+
+    Real ``.tif`` files go through rasterio.  Logical paths from a Zarr
+    scene's ``band_files`` (``scene.zarr/red``) are resolved with the engine's
+    compression helpers, transparently materialising data for pipeline code
+    that cannot read Zarr directly.
+    """
     import numpy as np
     import rasterio  # noqa: PLC0415
+
+    path = Path(path)
+    zarr_target = _zarr_band_target(path)
+    if zarr_target is not None and (
+        not path.is_file() or path.suffix.lower() not in (".tif", ".tiff")
+    ):
+        return _read_zarr_band(*zarr_target)
+    if not path.is_file():
+        raise SceneIndexError(f"Band file does not exist: {path}")
 
     with rasterio.open(path) as src:
         data = src.read(1, masked=True)
@@ -295,8 +397,17 @@ def read_scene_bands(scene: SceneInfo, names: list[str]) -> tuple[dict[str, Any]
     reference: dict[str, Any] | None = None
     for name in names:
         path = scene.bands.get(name)
+        if path is None and scene.directory is not None:
+            # Scenes created before band discovery learned about Zarr may only
+            # carry a directory; re-resolve their band paths on demand.
+            path = discover_bands(scene.directory).get(name)
         if path is None:
             raise SceneIndexError(f"Band '{name}' is missing from scene {scene.scene_id}")
+        path = Path(path)
+        if not path.is_absolute() and scene.directory is not None:
+            # ``band_files`` from a Zarr download holds logical paths such as
+            # ``scene.zarr/red`` relative to the scene directory.
+            path = Path(scene.directory) / path
         array, profile = _read_band(path)
         if reference is None:
             reference = profile
@@ -462,8 +573,9 @@ __all__ = [
     "INDEX_DESCRIPTIONS",
     "INDEX_FORMULAS",
     "GeneratedProduct",
-        "SceneInfo",
+    "SceneInfo",
     "UnsupportedIndexError",
+    "ZARR_INDEX_FILENAME",
     "available_indices",
     "compute_index",
     "describe_stats",

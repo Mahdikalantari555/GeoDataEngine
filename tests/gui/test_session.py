@@ -265,6 +265,45 @@ class TestDownload:
         ready_session.download()
         assert ready_session.store.path.exists()
 
+    def test_format_and_profile_reach_the_bridge(self, ready_session, fake_bridge, tmp_path):
+        ready_session.update_config(
+            output_dir=str(tmp_path / "out"),
+            output_format="zarr",
+            compression_profile="maximum",
+        )
+        ready_session.toggle_selection(ready_session.search()[0].id, True)
+        ready_session.download()
+        call = fake_bridge.download_calls[-1]
+        assert call["output_format"] == "zarr"
+        assert call["compression_profile"] == "maximum"
+
+    def test_explicit_download_flags_override_the_config(self, ready_session, fake_bridge, tmp_path):
+        ready_session.update_config(output_dir=str(tmp_path / "out"))
+        ready_session.toggle_selection(ready_session.search()[0].id, True)
+        ready_session.download(output_format="zarr", compression_profile="fast")
+        call = fake_bridge.download_calls[-1]
+        assert call["output_format"] == "zarr"
+        assert call["compression_profile"] == "fast"
+
+    def test_legacy_bridge_without_format_kwargs_still_works(self, ready_session, tmp_path):
+        """A bridge written for the old protocol is not broken by the new flags."""
+        ready_session.update_config(
+            output_dir=str(tmp_path / "out"), output_format="zarr"
+        )
+        scene_id = ready_session.search()[0].id
+        ready_session.toggle_selection(scene_id, True)
+
+        class LegacyBridge:
+            def download(
+                self, satellite, roi, date_range, selected_ids, output_dir, *,
+                max_cloud_cover, min_coverage_ratio, sort_by, mask_clouds=False, emit=None,
+            ):
+                return [{"scene_id": selected_ids[0], "directory": str(output_dir)}]
+
+        ready_session.bridge = LegacyBridge()
+        result = ready_session.download()
+        assert [scene.scene_id for scene in result.scenes] == [scene_id]
+
     def test_download_error_propagates(self, ready_session, fake_bridge, tmp_path):
         ready_session.update_config(output_dir=str(tmp_path / "out"))
         ready_session.toggle_selection(ready_session.search()[0].id, True)
@@ -459,6 +498,45 @@ class TestLiveBridge:
             "landsat-8", load_roi(roi_geojson_file), ("2024-01-01", "2024-12-31"),
             [], tmp_path, max_cloud_cover=10, min_coverage_ratio=1.0, sort_by="date",
         ) == []
+
+    def test_download_forwards_format_and_profile_to_fetch_scenes(self, roi_geojson_file, tmp_path):
+        from app.core.roi import load_roi
+
+        calls = []
+
+        class Fetcher:
+            def fetch_scenes(self, geometry, date_range, output_dir, **kwargs):
+                calls.append(kwargs)
+                return []
+
+        bridge = LiveEngineBridge(fetcher_factory=lambda satellite: Fetcher())
+        bridge.download(
+            "landsat-8", load_roi(roi_geojson_file), ("2024-01-01", "2024-12-31"),
+            ["A"], tmp_path, max_cloud_cover=10, min_coverage_ratio=1.0, sort_by="date",
+            output_format="zarr", compression_profile="maximum",
+        )
+        assert calls[0]["output_format"] == "zarr"
+        assert calls[0]["compression_profile"] == "maximum"
+
+    def test_download_without_flags_keeps_old_fetchers_working(self, roi_geojson_file, tmp_path):
+        from app.core.roi import load_roi
+
+        calls = []
+
+        class Fetcher:
+            def fetch_scenes(
+                self, geometry, date_range, output_dir, min_cloud_cover,
+                sort_by, min_coverage_ratio, selected_ids,
+            ):
+                calls.append("ok")
+                return []
+
+        bridge = LiveEngineBridge(fetcher_factory=lambda satellite: Fetcher())
+        bridge.download(
+            "landsat-8", load_roi(roi_geojson_file), ("2024-01-01", "2024-12-31"),
+            ["A"], tmp_path, max_cloud_cover=10, min_coverage_ratio=1.0, sort_by="date",
+        )
+        assert calls == ["ok"]
 
     def test_download_errors_are_wrapped(self, roi_geojson_file, tmp_path):
         from app.core.roi import load_roi

@@ -13,6 +13,7 @@ testable without network access or rasterio.
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,6 +50,24 @@ def _progress(emit: Emit, current: int, total: int, label: str = "") -> None:
         emit(f"[{current}/{total}] {label}")
 
 
+_DOWNLOAD_FORMAT_KWARGS = ("output_format", "compression_profile")
+
+
+def _bridge_download_kwargs(bridge: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Drop the new format flags for bridges written against the older protocol."""
+    try:
+        parameters = inspect.signature(bridge.download).parameters
+    except (TypeError, ValueError):  # pragma: no cover - exotic callables
+        return kwargs
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+        return kwargs
+    return {
+        key: value
+        for key, value in kwargs.items()
+        if key in parameters or key not in _DOWNLOAD_FORMAT_KWARGS
+    }
+
+
 class EngineBridge(Protocol):
     """The slice of the engine the GUI depends on."""
 
@@ -69,6 +88,8 @@ class EngineBridge(Protocol):
         sort_by: str,
         mask_clouds: bool = False,
         emit: Emit = _noop_emit,
+        output_format: str | None = None,
+        compression_profile: str | None = None,
     ) -> list[dict[str, Any]]: ...
 
     def metric_runner(self) -> presets.MetricRunner: ...
@@ -112,6 +133,8 @@ class LiveEngineBridge:
         sort_by: str,
         mask_clouds: bool = False,
         emit: Emit = _noop_emit,
+        output_format: str | None = None,
+        compression_profile: str | None = None,
     ) -> list[dict[str, Any]]:
         fetcher = self._fetcher(satellite, max_cloud_cover)
         if not selected_ids:
@@ -126,6 +149,12 @@ class LiveEngineBridge:
         # intentionally stay unchanged.
         if satellite in (HLS_L30, HLS_S30):
             kwargs["mask_clouds"] = bool(mask_clouds)
+        # Older fetchers reject unknown keywords; only forward flags the caller
+        # actually supplied (the fetcher applies its own defaults otherwise).
+        if output_format is not None:
+            kwargs["output_format"] = output_format
+        if compression_profile is not None:
+            kwargs["compression_profile"] = compression_profile
         try:
             results = fetcher.fetch_scenes(
                 roi.geometry,
@@ -324,27 +353,53 @@ class Session:
     # ------------------------------------------------------------------
     # Download
     # ------------------------------------------------------------------
-    def download(self, emit: Emit = _noop_emit) -> SessionResult:
-        """Download every selected scene into ``<output>/scenes``."""
+    def download(
+        self,
+        emit: Emit = _noop_emit,
+        *,
+        output_format: str | None = None,
+        compression_profile: str | None = None,
+    ) -> SessionResult:
+        """Download every selected scene into ``<output>/scenes``.
+
+        The output format and compression profile come from the persisted
+        config unless overridden by the caller (e.g. a CLI-style invocation).
+        """
         roi = self.require_roi()
         selected = self.selected_scene_ids()
         if not selected:
             raise ValueError("Select at least one scene to download")
 
+        config = self.config.normalized()
+        fmt = output_format if output_format is not None else config.output_format
+        profile = (
+            compression_profile
+            if compression_profile is not None
+            else config.compression_profile
+        )
         layout = ensure_layout(self.config.output_dir)
-        _log(emit, f"Downloading {len(selected)} scene(s) into {layout['scenes']}")
+        _log(
+            emit,
+            f"Downloading {len(selected)} scene(s) into {layout['scenes']} "
+            f"({fmt}, {profile})",
+        )
 
+        bridge_kwargs: dict[str, Any] = {
+            "max_cloud_cover": self.config.cloud_threshold,
+            "min_coverage_ratio": self.config.min_coverage_ratio,
+            "sort_by": self.config.sort_by,
+            "mask_clouds": self.config.mask_clouds,
+            "emit": emit,
+            "output_format": fmt,
+            "compression_profile": profile,
+        }
         raw_results = self.bridge.download(
             self.config.satellite,
             roi,
             self.config.date_range(),
             selected,
             layout["scenes"],
-            max_cloud_cover=self.config.cloud_threshold,
-            min_coverage_ratio=self.config.min_coverage_ratio,
-            sort_by=self.config.sort_by,
-            mask_clouds=self.config.mask_clouds,
-            emit=emit,
+            **_bridge_download_kwargs(self.bridge, bridge_kwargs),
         )
 
         scenes: list[DownloadResult] = []

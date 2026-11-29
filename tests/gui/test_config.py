@@ -8,7 +8,9 @@ from pathlib import Path
 import pytest
 from app.core.config import (
     BASIC_INDICES,
+    COMPRESSION_PROFILES,
     DEFAULT_MIRROR_URL,
+    OUTPUT_FORMATS,
     PRESET_NAMES,
     SATELLITES,
     SENTINEL_ONLY_INDICES,
@@ -28,6 +30,10 @@ class TestAppConfigDefaults:
         assert cfg.mode == "lite"
         assert cfg.preset in PRESET_NAMES
         assert cfg.mask_clouds is False
+        assert cfg.output_format == "geotiff"
+        assert cfg.compression_profile == "default"
+        assert cfg.output_format in OUTPUT_FORMATS
+        assert cfg.compression_profile in COMPRESSION_PROFILES
         assert cfg.mirror_url == DEFAULT_MIRROR_URL
         assert 0.0 <= cfg.min_coverage_ratio <= 1.0
         assert cfg.selected_indices  # something pre-ticked
@@ -67,6 +73,16 @@ class TestNormalization:
     def test_unknown_mode_falls_back_to_lite(self):
         assert AppConfig(mode="turbo").normalized().mode == "lite"
 
+    def test_unknown_format_and_profile_fall_back(self):
+        cfg = AppConfig(output_format="hdf5", compression_profile="lossy").normalized()
+        assert cfg.output_format == "geotiff"
+        assert cfg.compression_profile == "default"
+
+    def test_format_and_profile_are_case_insensitive(self):
+        cfg = AppConfig(output_format="ZARR", compression_profile="MAXIMUM").normalized()
+        assert cfg.output_format == "zarr"
+        assert cfg.compression_profile == "maximum"
+
     def test_normalized_returns_copy(self):
         original = AppConfig(cloud_threshold=500)
         copy = original.normalized()
@@ -84,6 +100,8 @@ class TestSerialization:
             cloud_threshold=15.0,
             min_coverage_ratio=0.75,
             mask_clouds=True,
+            output_format="zarr",
+            compression_profile="maximum",
             satellite="sentinel-2",
             sort_by="cloud_cover",
             crs_override="EPSG:32639",
@@ -100,6 +118,8 @@ class TestSerialization:
             "cloud_threshold",
             "min_coverage_ratio",
             "mask_clouds",
+            "output_format",
+            "compression_profile",
             "satellite",
             "sort_by",
             "crs_override",
@@ -178,11 +198,15 @@ class TestConfigStore:
         cfg = first.load()
         cfg.output_dir = "/data/output"
         cfg.cloud_threshold = 11.5
+        cfg.output_format = "zarr"
+        cfg.compression_profile = "fast"
         first.save(cfg)
 
         second = ConfigStore(directory)
         assert second.load().output_dir == "/data/output"
         assert second.load().cloud_threshold == 11.5
+        assert second.load().output_format == "zarr"
+        assert second.load().compression_profile == "fast"
 
 
 class TestVenvPython:

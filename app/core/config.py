@@ -52,6 +52,12 @@ SENTINEL_ONLY_INDICES: tuple[str, ...] = ("OPTRAM",)
 #: Sorting options offered in the Search tab.
 SORT_OPTIONS: tuple[str, ...] = ("date", "cloud_cover")
 
+#: Download output formats offered in the GUI (mirrors the engine's flags).
+OUTPUT_FORMATS: tuple[str, ...] = ("geotiff", "zarr")
+
+#: Lossless compression profiles offered in the GUI.
+COMPRESSION_PROFILES: tuple[str, ...] = ("fast", "default", "maximum")
+
 DEFAULT_MIRROR_URL = "https://mirror-pypi.runflare.com/simple"
 
 
@@ -90,6 +96,9 @@ class AppConfig:
     min_coverage_ratio: float = 0.55
     #: Set reflectance pixels flagged by HLS Fmask to NaN (HLS downloads only).
     mask_clouds: bool = False
+    #: Download container and lossless codec level passed to the fetchers.
+    output_format: str = "geotiff"
+    compression_profile: str = "default"
     satellite: str = LANDSAT8
     sort_by: str = "date"
     mirror_url: str = DEFAULT_MIRROR_URL
@@ -121,6 +130,10 @@ class AppConfig:
         if cfg.mode not in ("lite", "full"):
             cfg.mode = "lite"
         cfg.mask_clouds = bool(cfg.mask_clouds)
+        fmt = str(cfg.output_format).lower()
+        cfg.output_format = fmt if fmt in OUTPUT_FORMATS else "geotiff"
+        profile = str(cfg.compression_profile).lower()
+        cfg.compression_profile = profile if profile in COMPRESSION_PROFILES else "default"
         cfg.selected_indices = [i.upper() for i in cfg.selected_indices if i.upper() in BASIC_INDICES]
         if cfg.preset not in PRESET_NAMES:
             cfg.preset = "minimal"
@@ -138,6 +151,8 @@ class AppConfig:
             "cloud_threshold": self.cloud_threshold,
             "min_coverage_ratio": self.min_coverage_ratio,
             "mask_clouds": self.mask_clouds,
+            "output_format": self.output_format,
+            "compression_profile": self.compression_profile,
             "satellite": self.satellite,
             "sort_by": self.sort_by,
             "mirror_url": self.mirror_url,
@@ -229,6 +244,7 @@ def venv_python(venv_dir: Path | str) -> Path:
 
 __all__ = [
     "BASIC_INDICES",
+    "COMPRESSION_PROFILES",
     "CONFIG_FILENAME",
     "DEFAULT_MIRROR_URL",
     "HLS_L30",
@@ -236,6 +252,7 @@ __all__ = [
     "LANDSAT8",
     "LANDSAT9",
     "METADATA_DIRNAME",
+    "OUTPUT_FORMATS",
     "PRESET_NAMES",
     "PRODUCTS_DIRNAME",
     "SATELLITES",

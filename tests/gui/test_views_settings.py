@@ -50,6 +50,44 @@ class TestFieldBinding:
         assert cfg.min_coverage_ratio == 1.0
 
 
+class TestDownloadFormatWidgets:
+    def test_defaults_are_shown_in_both_tabs(self, app):
+        assert app.output_format_box.get() == "geotiff"
+        assert app.compression_profile_box.get() == "default"
+        assert app.settings_output_format_box.get() == "geotiff"
+        assert app.settings_compression_profile_box.get() == "default"
+        assert app.output_format_var.get() == "geotiff"
+        assert app.compression_profile_var.get() == "default"
+
+    def test_download_tab_selection_is_read_into_config(self, app):
+        app.output_format_box.set("zarr")
+        app.compression_profile_box.set("maximum")
+        cfg = app._collect_config()
+        assert cfg.output_format == "zarr"
+        assert cfg.compression_profile == "maximum"
+        # the mirrored widgets in Settings follow the selection
+        assert app.settings_output_format_box.get() == "zarr"
+        assert app.settings_compression_profile_box.get() == "maximum"
+
+    def test_settings_tab_selection_is_read_into_config(self, app):
+        app.settings_output_format_box.set("zarr")
+        app.settings_compression_profile_box.set("fast")
+        cfg = app._collect_config()
+        assert cfg.output_format == "zarr"
+        assert cfg.compression_profile == "fast"
+        assert app.output_format_box.get() == "zarr"
+        assert app.compression_profile_box.get() == "fast"
+
+    def test_shared_variables_drive_both_tabs(self, app):
+        app.output_format_var.set("zarr")
+        app.compression_profile_var.set("maximum")
+        cfg = app._collect_config()
+        assert cfg.output_format == "zarr"
+        assert cfg.compression_profile == "maximum"
+        assert app.output_format_box.get() == "zarr"
+        assert app.settings_compression_profile_box.get() == "maximum"
+
+
 class TestSaveSettings:
     def test_save_persists_every_field(self, app, tmp_path):
         app.output_entry_settings.set(str(tmp_path / "new_output"))
@@ -80,6 +118,14 @@ class TestSaveSettings:
         fake_toolkit.find_button("Save settings").invoke()
         assert app.session.store.load().output_dir.endswith("via_button")
 
+    def test_save_persists_download_format_and_profile(self, app):
+        app.settings_output_format_box.set("zarr")
+        app.settings_compression_profile_box.set("maximum")
+        app.save_settings()
+        saved = json.loads(app.session.store.path.read_text())
+        assert saved["output_format"] == "zarr"
+        assert saved["compression_profile"] == "maximum"
+
 
 class TestPersistenceAcrossRestart:
     def test_settings_are_restored_on_startup(self, tmp_path, fake_bridge, fake_toolkit):
@@ -96,6 +142,8 @@ class TestPersistenceAcrossRestart:
                 sort_by="cloud_cover",
                 mirror_url="https://pypi.org/simple",
                 crs_override="EPSG:32639",
+                output_format="zarr",
+                compression_profile="maximum",
                 selected_indices=["NDWI"],
             )
         )
@@ -119,6 +167,10 @@ class TestPersistenceAcrossRestart:
         assert desktop.mirror_entry.get() == "https://pypi.org/simple"
         assert desktop.crs_entry.get() == "EPSG:32639"
         assert desktop.output_entry.get().endswith("restored")
+        assert desktop.output_format_box.get() == "zarr"
+        assert desktop.compression_profile_box.get() == "maximum"
+        assert desktop.settings_output_format_box.get() == "zarr"
+        assert desktop.settings_compression_profile_box.get() == "maximum"
         assert desktop.index_vars["NDWI"].get() is True
         assert desktop.index_vars["NDVI"].get() is False
 

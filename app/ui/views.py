@@ -25,6 +25,8 @@ from ..core import catalog, indices
 from ..core.bootstrap import Bootstrapper
 from ..core.config import (
     BASIC_INDICES,
+    COMPRESSION_PROFILES,
+    OUTPUT_FORMATS,
     PRESET_NAMES,
     SATELLITES,
     SENTINEL2,
@@ -142,6 +144,14 @@ class DesktopApp:
         self.bands_label: Any = None
         self.mask_clouds_var: Any = None
         self.mask_clouds_check: Any = None
+        self.output_format_var: Any = None
+        self.compression_profile_var: Any = None
+        self.output_format_box: Any = None
+        self.compression_profile_box: Any = None
+        self.format_box: Any = None
+        self.compression_box: Any = None
+        self.settings_output_format_box: Any = None
+        self.settings_compression_profile_box: Any = None
         self.log_text: Any = None
         self.scene_listbox: Any = None
         self.index_vars: dict[str, Any] = {}
@@ -341,6 +351,38 @@ class DesktopApp:
         )
         self.mask_clouds_check.grid(row=2, column=0, columnspan=3, sticky="w", padx=6, pady=4)
 
+        # One pair of variables shared by the Download and Settings tabs so a
+        # change in either tab is used by the next download and persisted.
+        self.output_format_var = self.tk.StringVar(value="geotiff")
+        self.compression_profile_var = self.tk.StringVar(value="default")
+
+        self.tk.Label(head, text="Output format").grid(
+            row=3, column=0, sticky="w", padx=6, pady=4
+        )
+        self.output_format_box = self.tk.Combobox(
+            head,
+            values=list(OUTPUT_FORMATS),
+            state="readonly",
+            width=12,
+            textvariable=self.output_format_var,
+        )
+        self.output_format_box.grid(row=3, column=1, sticky="w", padx=6, pady=4)
+
+        self.tk.Label(head, text="Compression profile").grid(
+            row=3, column=2, sticky="w", padx=6, pady=4
+        )
+        self.compression_profile_box = self.tk.Combobox(
+            head,
+            values=list(COMPRESSION_PROFILES),
+            state="readonly",
+            width=12,
+            textvariable=self.compression_profile_var,
+        )
+        self.compression_profile_box.grid(row=3, column=3, sticky="w", padx=6, pady=4)
+        # Short aliases for callers that refer to the selector by label.
+        self.format_box = self.output_format_box
+        self.compression_box = self.compression_profile_box
+
         actions = self.tk.Frame(tab)
         actions.pack(fill="x", padx=10, pady=4)
         self.download_button = self.tk.Button(
@@ -451,6 +493,32 @@ class DesktopApp:
         self.settings_coverage_entry = self.tk.Entry(range_box, width=14)
         self.settings_coverage_entry.grid(row=1, column=3, padx=6)
 
+        download_box = self.tk.LabelFrame(tab, text="Download defaults")
+        download_box.pack(fill="x", padx=10, pady=6)
+        self.tk.Label(download_box, text="Output format").grid(
+            row=0, column=0, sticky="w", padx=6, pady=4
+        )
+        self.settings_output_format_box = self.tk.Combobox(
+            download_box,
+            values=list(OUTPUT_FORMATS),
+            state="readonly",
+            width=12,
+            textvariable=self.output_format_var,
+        )
+        self.settings_output_format_box.grid(row=0, column=1, sticky="w", padx=6, pady=4)
+
+        self.tk.Label(download_box, text="Compression profile").grid(
+            row=0, column=2, sticky="w", padx=6, pady=4
+        )
+        self.settings_compression_profile_box = self.tk.Combobox(
+            download_box,
+            values=list(COMPRESSION_PROFILES),
+            state="readonly",
+            width=12,
+            textvariable=self.compression_profile_var,
+        )
+        self.settings_compression_profile_box.grid(row=0, column=3, sticky="w", padx=6, pady=4)
+
         env_box = self.tk.LabelFrame(tab, text="Python environment")
         env_box.pack(fill="x", padx=10, pady=6)
         self.env_label = self.tk.Label(env_box, text="Environment: unknown")
@@ -522,6 +590,20 @@ class DesktopApp:
         self._set_entry(self.settings_coverage_entry, cfg.min_coverage_ratio)
         if self.mask_clouds_var is not None:
             self.mask_clouds_var.set(bool(cfg.mask_clouds))
+        if self.output_format_var is not None:
+            self.output_format_var.set(cfg.output_format)
+        if self.compression_profile_var is not None:
+            self.compression_profile_var.set(cfg.compression_profile)
+        for box in (
+            self.output_format_box,
+            self.settings_output_format_box,
+        ):
+            self._set_combobox(box, cfg.output_format)
+        for box in (
+            self.compression_profile_box,
+            self.settings_compression_profile_box,
+        ):
+            self._set_combobox(box, cfg.compression_profile)
         self._set_combobox(self.satellite_box, cfg.satellite)
         self._set_combobox(self.sort_box, cfg.sort_by)
         self._set_combobox(self.preset_box, cfg.preset)
@@ -551,6 +633,25 @@ class DesktopApp:
         )
         if self.mask_clouds_var is not None:
             cfg.mask_clouds = bool(self.mask_clouds_var.get())
+
+        # The Download and Settings selectors share variables; also look at
+        # every widget so toolkits without ``textvariable`` support behave the
+        # same way.  A changed selector wins over the persisted value.
+        cfg.output_format = self._download_choice(
+            cfg.output_format,
+            OUTPUT_FORMATS,
+            self.output_format_var,
+            self.output_format_box,
+            self.settings_output_format_box,
+        )
+        cfg.compression_profile = self._download_choice(
+            cfg.compression_profile,
+            COMPRESSION_PROFILES,
+            self.compression_profile_var,
+            self.compression_profile_box,
+            self.settings_compression_profile_box,
+        )
+        self._sync_download_choices(cfg.output_format, cfg.compression_profile)
         cfg.satellite = self._combobox_value(self.satellite_box, cfg.satellite)
         cfg.sort_by = self._combobox_value(self.sort_box, cfg.sort_by)
         cfg.output_dir = (
@@ -1068,6 +1169,40 @@ class DesktopApp:
         except Exception:  # pragma: no cover
             return default
         return value or default
+
+    @staticmethod
+    def _download_choice(
+        current: str, choices: tuple[str, ...], *widgets: Any
+    ) -> str:
+        """Pick the selected download flag from variables and selector widgets."""
+        values: list[str] = []
+        for widget in widgets:
+            if widget is None or not hasattr(widget, "get"):
+                continue
+            try:
+                value = str(widget.get()).strip().lower()
+            except Exception:  # pragma: no cover - destroyed widget
+                continue
+            if value in choices and value not in values:
+                values.append(value)
+        for value in values:
+            if value != current:
+                return value
+        return values[0] if values else current
+
+    def _sync_download_choices(self, output_format: str, compression_profile: str) -> None:
+        """Keep both tabs and their shared variables showing the same values."""
+        if self.output_format_var is not None:
+            self.output_format_var.set(output_format)
+        if self.compression_profile_var is not None:
+            self.compression_profile_var.set(compression_profile)
+        for box in (self.output_format_box, self.settings_output_format_box):
+            self._set_combobox(box, output_format)
+        for box in (
+            self.compression_profile_box,
+            self.settings_compression_profile_box,
+        ):
+            self._set_combobox(box, compression_profile)
 
     def _set_label(self, label: Any, text: str) -> None:
         if label is None:

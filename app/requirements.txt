@@ -21,3 +21,5 @@ planetary-computer>=1.0
 tenacity>=8.0
 loguru>=0.7
 pyshp>=2.3
+zarr>=2.14,<4
+numcodecs>=0.12

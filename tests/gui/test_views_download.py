@@ -121,6 +121,46 @@ class TestCloudMaskToggle:
         assert fake_bridge.download_calls[-1]["mask_clouds"] is True
 
 
+class TestDownloadFormat:
+    def test_defaults_reach_the_fake_bridge(self, ready_app, fake_bridge):
+        ready_app.select_all_results()
+        ready_app.download_selected()
+        call = fake_bridge.download_calls[-1]
+        assert call["output_format"] == "geotiff"
+        assert call["compression_profile"] == "default"
+
+    @pytest.mark.parametrize(
+        ("fmt", "profile"),
+        [("zarr", "fast"), ("zarr", "maximum"), ("geotiff", "maximum")],
+    )
+    def test_selected_flags_reach_the_fake_bridge(self, ready_app, fake_bridge, fmt, profile):
+        ready_app.output_format_box.set(fmt)
+        ready_app.compression_profile_box.set(profile)
+        ready_app.select_all_results()
+        ready_app.download_selected()
+        call = fake_bridge.download_calls[-1]
+        assert call["output_format"] == fmt
+        assert call["compression_profile"] == profile
+
+    def test_settings_selection_reaches_the_fake_bridge(self, ready_app, fake_bridge):
+        ready_app.settings_output_format_box.set("zarr")
+        ready_app.settings_compression_profile_box.set("maximum")
+        ready_app.select_all_results()
+        ready_app.download_selected()
+        call = fake_bridge.download_calls[-1]
+        assert call["output_format"] == "zarr"
+        assert call["compression_profile"] == "maximum"
+
+    def test_flags_are_persisted_after_download(self, ready_app, store):
+        ready_app.output_format_box.set("zarr")
+        ready_app.compression_profile_box.set("fast")
+        ready_app.select_all_results()
+        ready_app.download_selected()
+        saved = store.load()
+        assert saved.output_format == "zarr"
+        assert saved.compression_profile == "fast"
+
+
 class TestProgressWidget:
     def test_set_progress_fraction_and_label(self, app):
         app.set_progress(2, 4, "scene")

@@ -127,6 +127,7 @@ def cli(ctx, verbose, log_file, config):
     \b
     Common commands:
       \b
+      metric download       Download scenes from Planetary Computer
       metric process        Process multiple scenes
       metric process-scene  Process a single scene
       metric anchors        Manage anchor pixels
@@ -161,6 +162,150 @@ def cli(ctx, verbose, log_file, config):
 
     ctx.obj['verbose'] = verbose
     ctx.obj['log_file'] = log_file
+
+
+# ============================================================================
+# Download Command
+# ============================================================================
+
+# Fetcher classes are resolved lazily: importing the engine's download stack
+# is expensive, and keeping the names in this module lets CLI tests patch them.
+PlanetaryComputerLandsatFetcher = None
+SentinelPlanetaryComputerFetcher = None
+Sentinel1PlanetaryComputerFetcher = None
+HLSL30Fetcher = None
+HLSS30Fetcher = None
+
+FETCHER_CLASS_NAMES = {
+    'landsat-8': 'PlanetaryComputerLandsatFetcher',
+    'landsat-9': 'PlanetaryComputerLandsatFetcher',
+    'sentinel-2': 'SentinelPlanetaryComputerFetcher',
+    'sentinel-1': 'Sentinel1PlanetaryComputerFetcher',
+    'hls-l30': 'HLSL30Fetcher',
+    'hls-s30': 'HLSS30Fetcher',
+}
+
+HLS_SATELLITES = ('hls-l30', 'hls-s30')
+
+
+def _resolve_fetcher_class(satellite: str):
+    """Return the fetcher class for ``satellite``, caching it in this module.
+
+    A patched module-level class (as used by the CLI tests) wins over the real
+    engine class, so no import or network access happens in that case.
+    """
+    class_name = FETCHER_CLASS_NAMES[satellite]
+    fetcher_class = globals().get(class_name)
+    if fetcher_class is None:
+        from data_engine.io import planetary_computer_fetcher as fetchers
+
+        fetcher_class = getattr(fetchers, class_name)
+        globals()[class_name] = fetcher_class
+    return fetcher_class
+
+
+@cli.command()
+@click.option('--roi', type=click.Path(exists=True, path_type=Path), required=True, help='ROI geometry as a GeoJSON file')
+@click.option('--output-dir', '-o', type=click.Path(path_type=Path), required=True, help='Output directory for downloaded scenes')
+@click.option('--satellite', type=click.Choice(list(FETCHER_CLASS_NAMES), case_sensitive=False), default='landsat-8', show_default=True, help='Satellite collection to download')
+@click.option('--start-date', '-s', type=str, callback=validate_date, help='Start date (YYYY-MM-DD)')
+@click.option('--end-date', '-e', type=str, callback=validate_date, help='End date (YYYY-MM-DD)')
+@click.option('--resolution', type=float, default=30.0, show_default=True, help='Output resolution in metres')
+@click.option('--min-coverage-ratio', type=float, default=0.55, show_default=True, help='Minimum valid-pixel coverage ratio (0-1)')
+@click.option('--cloud-threshold', type=float, default=70.0, show_default=True, help='Maximum cloud cover percentage')
+@click.option('--format', 'output_format', type=click.Choice(['geotiff', 'zarr'], case_sensitive=False), default='geotiff', show_default=True, help='Lossless download output format')
+@click.option('--compression-profile', type=click.Choice(['fast', 'default', 'maximum'], case_sensitive=False), default='default', show_default=True, help='Lossless compression profile')
+@click.option('--mask-clouds', is_flag=True, default=False, help='Mask clouds in HLS reflectance (HLS only)')
+@click.option('--dry-run', is_flag=True, default=False, help='Show resolved parameters without downloading')
+def download(roi, output_dir, satellite, start_date, end_date, resolution,
+             min_coverage_ratio, cloud_threshold, output_format,
+             compression_profile, mask_clouds, dry_run):
+    """
+    Download scenes clipped to an ROI from the Planetary Computer.
+
+    \b
+    Examples:
+      \b
+      data-engine download --roi sample/sample.geojson -o output/ -s 2025-09-15 -e 2025-12-04
+      data-engine download --roi roi.geojson -o output/ --satellite sentinel-2 --format zarr
+      data-engine download --roi roi.geojson -o output/ --compression-profile maximum --dry-run
+
+    Both GeoTIFF and Zarr downloads are lossless; the compression profile
+    selects the codec level used for the downloaded bands.
+    """
+    from data_engine.io.errors import DownloadError, NoSceneFoundError
+
+    start_date = start_date or datetime(1970, 1, 1)
+    end_date = end_date or datetime.now()
+
+    try:
+        with open(roi, encoding='utf-8') as f:
+            roi_geometry = json.load(f)
+    except (OSError, ValueError) as e:
+        raise click.ClickException(f'Could not read ROI GeoJSON {roi}: {e}') from e
+
+    fetcher_class = _resolve_fetcher_class(satellite)
+    class_name = FETCHER_CLASS_NAMES[satellite]
+    actual_name = getattr(fetcher_class, '__name__', None)
+    if not isinstance(actual_name, str):
+        actual_name = class_name
+
+    if dry_run:
+        click.echo('Dry run - no scenes will be downloaded')
+        click.echo(f'  ROI: {roi}')
+        click.echo(f'  Output directory: {output_dir}')
+        click.echo(f'  Satellite: {satellite}')
+        click.echo(f'  Fetcher: {actual_name}')
+        click.echo(f'  Date range: {start_date:%Y-%m-%d} to {end_date:%Y-%m-%d}')
+        click.echo(f'  Resolution: {resolution} m')
+        click.echo(f'  Min coverage ratio: {min_coverage_ratio}')
+        click.echo(f'  Cloud threshold: {cloud_threshold}%')
+        click.echo(f'  Format: {output_format}')
+        click.echo(f'  Compression profile: {compression_profile}')
+        click.echo(f'  Mask clouds: {mask_clouds}')
+        return
+
+    click.echo(f'Downloading {satellite} scenes into {output_dir}')
+    click.echo(f'  Format: {output_format} / {compression_profile}')
+    click.echo(f'  Date range: {start_date:%Y-%m-%d} to {end_date:%Y-%m-%d}')
+
+    try:
+        fetcher = fetcher_class(max_cloud_cover=cloud_threshold)
+    except Exception as e:
+        raise click.ClickException(f'Could not initialise {satellite} fetcher: {e}') from e
+
+    options = {
+        'min_cloud_cover': cloud_threshold,
+        'resolution': resolution,
+        'min_coverage_ratio': min_coverage_ratio,
+        'output_format': output_format,
+        'compression_profile': compression_profile,
+    }
+    # Only HLS exposes the cloud-masking flag on fetch_scenes.
+    if satellite in HLS_SATELLITES:
+        options['mask_clouds'] = bool(mask_clouds)
+
+    try:
+        results = fetcher.fetch_scenes(
+            roi_geometry,
+            (start_date, end_date),
+            str(output_dir),
+            **options,
+        )
+    except (NoSceneFoundError, DownloadError) as e:
+        raise click.ClickException(str(e)) from e
+    except Exception as e:
+        raise click.ClickException(f'Download failed: {e}') from e
+
+    results = results or []
+    click.echo(f'\n[OK] Downloaded {len(results)} scene(s)')
+    for result in results:
+        click.echo(
+            f'  - {result.get("scene_id", "unknown")} '
+            f'({result.get("date", "unknown")}): '
+            f'{result.get("bands_downloaded", 0)} bands -> {result.get("directory", output_dir)}'
+        )
+    click.echo(f'Output directory: {output_dir}')
 
 
 # ============================================================================

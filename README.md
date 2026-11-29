@@ -95,6 +95,47 @@ data-engine run-metric \
 ```
 
 
+## Lossless scene downloads
+
+The Planetary Computer downloaders write **lossless** scene data by default.
+GeoTIFF bands use ZSTD level 3 with a dtype-aware predictor (2 for integer,
+3 for float) and are only tiled for grids ≥256 px; when ZSTD is unavailable
+GDAL silently falls back to DEFLATE level 6. Zarr output uses Blosc + ZSTD +
+byte shuffle with `(256, 256)` chunks, v2 by default (v3 selectable). No codec
+changes pixel values: dtype, NaN/nodata positions, CRS, transform and the
+`MTL.json` sidecar are preserved byte-for-byte.
+
+Select the format and named profile in Python, on the CLI or in the GUI:
+
+```python
+from data_engine.io.planetary_computer_fetcher import PlanetaryComputerLandsatFetcher
+
+fetcher = PlanetaryComputerLandsatFetcher()
+fetcher.fetch_scenes(
+    roi_geometry, ("2024-06-01", "2024-06-30"), "scenes/",
+    output_format="zarr",            # or "geotiff" (default)
+    compression_profile="maximum",   # fast | default | maximum
+)
+```
+
+```bash
+# Download to a single Zarr store with the fastest profile
+data-engine download --roi sample/sample.geojson -o scenes/ \
+  --satellite landsat-8 -s 2024-06-01 -e 2024-06-30 \
+  --format zarr --compression-profile fast
+```
+
+For downstream code that requires `<band>.tif` paths, use
+`data_engine.io.compression.materialize_geotiff(scene_dir, band, target)` —
+it writes a temporary GeoTIFF copy and leaves the Zarr store untouched.
+The ROI is stored alongside the scenes as gzip-compressed GeoJSON
+(`roi.geojson.gz`), readable with `read_roi_sidecar()`.
+
+Benchmarks on the `sample/sample.geojson` ROI: GeoTIFF ZSTD+predictor is
+~1.48× smaller than LZW and Zarr Blosc-ZSTD+shuffle ~1.60–1.68×, all with
+exact round-trips. See
+`openspec/changes/add-lossless-download-compression/benchmark.md`.
+
 ## Desktop GUI
 
 `app/` provides a Tkinter desktop app for users who do not want a terminal:

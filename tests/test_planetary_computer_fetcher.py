@@ -669,6 +669,62 @@ class TestSentinel1PlanetaryComputerFetcher:
         assert calls[0]["tps"] is True
         assert calls[0]["source"].startswith("/vsicurl/")
 
+    @patch("data_engine.io.planetary_computer_fetcher._configure_gdal_http")
+    @patch("planetary_computer.sign")
+    def test_download_clip_bounds_cover_all_roi_corners(self, mock_sign, mock_gdal, tmp_path):
+        """The UTM extent must enclose all four corners of the WGS84 ROI bbox."""
+        from pyproj import Transformer
+
+        from data_engine.io.planetary_computer_fetcher import (
+            Sentinel1PlanetaryComputerFetcher,
+        )
+
+        # Non-square bbox: in UTM the western edge tilts, so transforming only
+        # (min_lon, min_lat) and (max_lon, max_lat) misses two corners.
+        bbox = [
+            48.20651821280734,
+            30.968429516813252,
+            48.26870568181328,
+            31.038261292640513,
+        ]
+        calls = []
+
+        def fake_warp(dest, source, **kwargs):
+            calls.append(kwargs)
+            with rasterio.open(
+                dest,
+                "w",
+                driver="GTiff",
+                height=4,
+                width=4,
+                count=1,
+                dtype="uint16",
+                crs=kwargs["dstSRS"],
+                transform=rasterio.Affine(10, 0, 0, 0, -10, 0),
+                nodata=0,
+            ) as dst:
+                dst.write(np.full((4, 4), 100, dtype="uint16"), 1)
+
+        gdal = Mock()
+        gdal.Warp.side_effect = fake_warp
+        mock_gdal.return_value = gdal
+
+        item = self._s1_item()
+        mock_sign.return_value = item
+        fetcher = Sentinel1PlanetaryComputerFetcher()
+        fetcher.download_and_clip_bands(item, bbox, tmp_path, 10.0)
+
+        transformer = Transformer.from_crs("EPSG:4326", calls[0]["dstSRS"], always_xy=True)
+        corners = [
+            transformer.transform(lon, lat)
+            for lon in (bbox[0], bbox[2])
+            for lat in (bbox[1], bbox[3])
+        ]
+        minx, miny, maxx, maxy = calls[0]["outputBounds"]
+        for x, y in corners:
+            assert minx <= x <= maxx
+            assert miny <= y <= maxy
+
     def test_fetch_scenes_uses_sentinel1_folder_names(self, tmp_path):
         """``fetch_scenes`` writes into ``sentinel1_<date>_<orbit>``."""
         from data_engine.io.planetary_computer_fetcher import (
@@ -1225,6 +1281,28 @@ class TestHLSPlanetaryComputerFetcher:
         assert mtl["mask_clouds"] is True
         with rasterio.open(Path(results[0]["band_files"]["blue"])) as src:
             assert np.isnan(src.read(1)[0, 1])
+
+
+class TestBboxToUtmBounds:
+    """UTM bounds derived from a GeoJSON bbox must cover every corner."""
+
+    @pytest.mark.parametrize(
+        ("bbox", "epsg"),
+        [
+            ([48.20651821280734, 30.968429516813252, 48.26870568181328, 31.038261292640513], 32639),
+            ([48.20651821280734, -31.038261292640513, 48.26870568181328, -30.968429516813252], 32739),
+        ],
+    )
+    def test_bounds_enclose_all_four_corners(self, bbox, epsg):
+        from pyproj import Transformer
+
+        minx, miny, maxx, maxy = pcf._bbox_to_utm_bounds(bbox, epsg)
+        transformer = Transformer.from_crs("EPSG:4326", f"EPSG:{epsg}", always_xy=True)
+        for lon in (bbox[0], bbox[2]):
+            for lat in (bbox[1], bbox[3]):
+                x, y = transformer.transform(lon, lat)
+                assert minx <= x <= maxx
+                assert miny <= y <= maxy
 
 
 if __name__ == "__main__":

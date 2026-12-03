@@ -109,6 +109,31 @@ if 'PROJ_LIB' in os.environ:
 
 logger = logging.getLogger(__name__)
 
+
+def _bbox_to_utm_bounds(
+    bbox: list[float], epsg: int
+) -> tuple[float, float, float, float]:
+    """Convert a WGS84 bbox to UTM bounds covering all four corners.
+
+    Transforming only the two diagonal corners is not sufficient: in a
+    projected CRS the edges of a lon/lat rectangle are curved and tilted, so
+    the x/y extrema can fall on the other two corners. Transform every corner
+    and take the min/max to guarantee the ROI is fully enclosed.
+    """
+    transformer = Transformer.from_crs("EPSG:4326", f"EPSG:{epsg}", always_xy=True)
+    corners = [
+        transformer.transform(lon, lat)
+        for lon in (bbox[0], bbox[2])
+        for lat in (bbox[1], bbox[3])
+    ]
+    return (
+        min(x for x, _ in corners),
+        min(y for _, y in corners),
+        max(x for x, _ in corners),
+        max(y for _, y in corners),
+    )
+
+
 # Band mapping for MPC STAC assets - matches LandsatReader.DEFAULT_BAND_MAPPING
 MPC_BAND_MAPPING = {
     'blue': 'blue',
@@ -746,10 +771,7 @@ class PlanetaryComputerLandsatFetcher:
             raise AuthenticationError(f"MPC authentication failed for item {item.id}: {e}") from e
 
         utm_epsg = self._get_utm_epsg(bbox)
-        transformer = Transformer.from_crs("EPSG:4326", f"EPSG:{utm_epsg}", always_xy=True)
-        min_x, min_y = transformer.transform(bbox[0], bbox[1])
-        max_x, max_y = transformer.transform(bbox[2], bbox[3])
-        utm_bounds = (min_x, min_y, max_x, max_y)
+        utm_bounds = _bbox_to_utm_bounds(bbox, utm_epsg)
 
         asset_keys = [b for b in self.bands if b in signed_item.assets]
         if not asset_keys:
@@ -1200,10 +1222,7 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
         settings = settings or CompressionSettings()
 
         utm_epsg = self._get_utm_epsg(bbox)
-        transformer = Transformer.from_crs("EPSG:4326", f"EPSG:{utm_epsg}", always_xy=True)
-        min_x, min_y = transformer.transform(bbox[0], bbox[1])
-        max_x, max_y = transformer.transform(bbox[2], bbox[3])
-        utm_bounds = (min_x, min_y, max_x, max_y)
+        utm_bounds = _bbox_to_utm_bounds(bbox, utm_epsg)
         out_crs = f"EPSG:{utm_epsg}"
 
         # Resolve internal band names → Sentinel asset keys
@@ -1544,12 +1563,7 @@ class HLSPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
             src_crs = src.crs
             src_transform = src.transform
             nodata = src.nodata
-            transformer = Transformer.from_crs(
-                "EPSG:4326", f"EPSG:{out_epsg}", always_xy=True
-            )
-            min_x, min_y = transformer.transform(bbox[0], bbox[1])
-            max_x, max_y = transformer.transform(bbox[2], bbox[3])
-            roi_bounds = (min_x, min_y, max_x, max_y)
+            roi_bounds = _bbox_to_utm_bounds(bbox, out_epsg)
 
             window = from_bounds(
                 roi_bounds[0], roi_bounds[1], roi_bounds[2], roi_bounds[3], src_transform
@@ -2256,10 +2270,7 @@ class Sentinel1PlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
 
         utm_epsg = self._get_utm_epsg(bbox)
         out_crs = f"EPSG:{utm_epsg}"
-        transformer = Transformer.from_crs("EPSG:4326", out_crs, always_xy=True)
-        min_x, min_y = transformer.transform(bbox[0], bbox[1])
-        max_x, max_y = transformer.transform(bbox[2], bbox[3])
-        utm_bounds = (min_x, min_y, max_x, max_y)
+        utm_bounds = _bbox_to_utm_bounds(bbox, utm_epsg)
 
         size = float(resolution or self.resolution)
         downloaded: dict[str, Path] = {}
@@ -2643,10 +2654,7 @@ class Sentinel1RtcPlanetaryComputerFetcher(Sentinel1PlanetaryComputerFetcher):
 
         utm_epsg = self._get_utm_epsg(bbox)
         out_crs = f"EPSG:{utm_epsg}"
-        transformer = Transformer.from_crs("EPSG:4326", out_crs, always_xy=True)
-        min_x, min_y = transformer.transform(bbox[0], bbox[1])
-        max_x, max_y = transformer.transform(bbox[2], bbox[3])
-        utm_bounds = (min_x, min_y, max_x, max_y)
+        utm_bounds = _bbox_to_utm_bounds(bbox, utm_epsg)
 
         size = float(resolution or self.resolution)
         downloaded: dict[str, Path] = {}

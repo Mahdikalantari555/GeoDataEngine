@@ -136,6 +136,38 @@ Benchmarks on the `sample/sample.geojson` ROI: GeoTIFF ZSTD+predictor is
 exact round-trips. See
 `openspec/changes/add-lossless-download-compression/benchmark.md`.
 
+## HLS S30 red-edge bands
+
+HLS v2.0 S30 (Sentinel-2) scenes carry four bands that are **not** in the
+default download set: red-edge 1/2/3 (`B05`, `B06`, `B07`) and narrow NIR
+(`B8A`). The fetcher exposes them as `rededge05`, `rededge06`, `rededge07`
+and `nir08a` via `HLS_S30_RED_EDGE_BANDS`. They are opt-in — pass a custom
+`bands` list so default download size and L30 behaviour are unchanged:
+
+```python
+from data_engine.io.planetary_computer_fetcher import (
+    HLS_S30_RED_EDGE_BANDS, HLS_S30_REQUIRED_BANDS, HLSS30Fetcher,
+)
+
+bands = list(HLS_S30_REQUIRED_BANDS) + list(HLS_S30_RED_EDGE_BANDS)
+fetcher = HLSS30Fetcher(max_cloud_cover=100.0, bands=bands)
+# fetcher.BAND_MAPPING maps: blue->B02, green->B03, red->B04, nir08->B08,
+# swir16->B11, swir22->B12, rededge05->B05, rededge06->B06,
+# rededge07->B07, nir08a->B8A, fmask->Fmask.
+```
+
+`examples/download_hls_s30_red_edge.py` is a complete, runnable example that
+screens scenes on the ROI-clipped Fmask (never on the whole-tile STAC
+`eo:cloud_cover`) and writes only the reflectance of scenes that pass:
+
+```bash
+python examples/download_hls_s30_red_edge.py \
+  --roi sample/Farms_subset.geojson \
+  --start 2023-01-01 --end 2023-03-01 \
+  --max-cloud-pixels 0.10 \
+  --out /tmp/opencode/hls_s30_red_edge
+```
+
 ## Desktop GUI
 
 `app/` provides a Tkinter desktop app for users who do not want a terminal:

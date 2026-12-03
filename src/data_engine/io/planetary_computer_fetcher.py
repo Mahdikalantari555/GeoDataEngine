@@ -168,11 +168,18 @@ HLS_S30_BAND_MAPPING = {
     'blue': 'B02',
     'green': 'B03',
     'red': 'B04',
+    'rededge05': 'B05',
+    'rededge06': 'B06',
+    'rededge07': 'B07',
     'nir08': 'B08',
+    'nir08a': 'B8A',
     'swir16': 'B11',
     'swir22': 'B12',
     'fmask': 'Fmask',
 }
+
+#: Sentinel-2 red-edge / narrow-NIR bands (optional, opt-in via fetcher bands).
+HLS_S30_RED_EDGE_BANDS = ['rededge05', 'rededge06', 'rededge07', 'nir08a']
 
 #: Default internal bands for HLS.  S30 drops ``lwir11``; see
 #: :data:`HLS_S30_REQUIRED_BANDS`.

@@ -19,6 +19,8 @@ from data_engine.io.planetary_computer_fetcher import (
     HLS_FMASK_NODATA,
     HLS_NODATA,
     HLS_REQUIRED_BANDS,
+    HLS_S30_BAND_MAPPING,
+    HLS_S30_RED_EDGE_BANDS,
     HLS_S30_REQUIRED_BANDS,
     HLS_SR_SCALE,
     HLSL30Fetcher,
@@ -965,6 +967,25 @@ class TestHLSPlanetaryComputerFetcher:
             "B02", "B03", "B04", "B08", "B11", "B12", "Fmask",
         ]
         assert "B10" not in [fetcher.BAND_MAPPING[b] for b in fetcher.bands]
+
+    def test_s30_red_edge_bands_opt_in(self):
+        """S30 red-edge / narrow-NIR bands are available but not in defaults."""
+        assert HLS_S30_RED_EDGE_BANDS == [
+            "rededge05", "rededge06", "rededge07", "nir08a",
+        ]
+        assert [HLS_S30_BAND_MAPPING[b] for b in HLS_S30_RED_EDGE_BANDS] == [
+            "B05", "B06", "B07", "B8A",
+        ]
+        # Defaults do not include them (keeps L30/S30 default size unchanged).
+        assert not set(HLS_S30_RED_EDGE_BANDS) & set(HLS_S30_REQUIRED_BANDS)
+        # Opt-in via the fetcher's bands argument.
+        bands = list(HLS_S30_REQUIRED_BANDS) + list(HLS_S30_RED_EDGE_BANDS)
+        fetcher = HLSS30Fetcher(bands=bands)
+        assert fetcher.bands == bands
+        assert [fetcher.BAND_MAPPING[b] for b in fetcher.bands] == [
+            "B02", "B03", "B04", "B08", "B11", "B12", "Fmask",
+            "B05", "B06", "B07", "B8A",
+        ]
 
     def test_invalid_product_and_threshold(self):
         with pytest.raises(ValueError, match="Unknown HLS product"):

@@ -114,3 +114,10 @@ def test_sentinel_band_reads_are_parallel_and_red_band_is_used_for_coverage(
     np.testing.assert_array_equal(captured["red_data"], red)
     assert captured["red_nodata"] == 0
     assert set(written) == {"blue", "red"}
+
+def test_sentinel_mapping_includes_all_red_edge_and_narrow_nir_bands():
+    mapping = fetcher_module.SentinelPlanetaryComputerFetcher.SENTINEL_BAND_MAPPING
+    assert mapping["rededge05"] == "B05"
+    assert mapping["rededge06"] == "B06"
+    assert mapping["rededge07"] == "B07"
+    assert mapping["nir08a"] == "B8A"

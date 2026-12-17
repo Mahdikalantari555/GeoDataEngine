@@ -48,10 +48,10 @@ def test_sentinel_band_reads_are_parallel_and_red_band_is_used_for_coverage(
             try:
                 barrier.wait(timeout=3)
                 # Make blue finish first to exercise replacement by red.
-                if self.href == "blue":
+                if self.href == "red":
                     time.sleep(0.02)
-                    return blue.copy()
-                return red.copy()
+                    return red.copy()
+                return blue.copy()
             finally:
                 with lock:
                     active -= 1

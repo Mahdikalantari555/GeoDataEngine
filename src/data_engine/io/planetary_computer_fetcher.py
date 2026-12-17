@@ -1137,6 +1137,7 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
 
     #: Sentinel-2 validates against its own asset names, not the Landsat ones.
     BAND_MAPPING = SENTINEL_BAND_MAPPING
+    #: Maximum simultaneous remote Sentinel-2 COG window reads by default.
     DEFAULT_DOWNLOAD_WORKERS = 4
 
     def __init__(
@@ -1147,6 +1148,13 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
         source_crs: str = "EPSG:4326",
         download_workers: int = DEFAULT_DOWNLOAD_WORKERS,
     ) -> None:
+        """Initialize the fetcher.
+
+        Args:
+            download_workers: Maximum number of Sentinel-2 band COG windows
+                read concurrently. Defaults to four; set to one to disable
+                concurrent band reads.
+        """
         # Use internal band names (blue, green, …) as the primary band list.
         required = ['blue', 'green', 'red', 'nir08', 'swir16', 'swir22', 'qa60', 'scl']
         if download_workers < 1:

@@ -5,6 +5,7 @@ Microsoft Planetary Computer's STAC API at runtime.
 """
 
 import contextlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import logging
 import os
@@ -1136,6 +1137,7 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
 
     #: Sentinel-2 validates against its own asset names, not the Landsat ones.
     BAND_MAPPING = SENTINEL_BAND_MAPPING
+    DEFAULT_DOWNLOAD_WORKERS = 4
 
     def __init__(
         self,
@@ -1143,9 +1145,13 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
         bands: list[str] = None,
         max_cloud_cover: float = 70.0,
         source_crs: str = "EPSG:4326",
+        download_workers: int = DEFAULT_DOWNLOAD_WORKERS,
     ) -> None:
         # Use internal band names (blue, green, …) as the primary band list.
         required = ['blue', 'green', 'red', 'nir08', 'swir16', 'swir22', 'qa60', 'scl']
+        if download_workers < 1:
+            raise ValueError("download_workers must be >= 1")
+        self.download_workers = int(download_workers)
         super().__init__(
             collection=collection,
             bands=bands or required,
@@ -1238,7 +1244,9 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
                 f"Available assets: {list(signed_item.assets.keys())}"
             )
 
-        # Download and process each band individually to avoid file handle issues
+        # Read remote COG windows concurrently. Each worker owns its rasterio
+        # dataset handle; processing/writing remains in the caller thread so
+        # output creation and shared metadata updates are deterministic.
         downloaded_files: dict[str, Path] = {}
         asset_to_internal = {v: k for k, v in self.SENTINEL_BAND_MAPPING.items()}
         arrays: dict[str, np.ndarray] = {}
@@ -1246,81 +1254,94 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
         red_data: np.ndarray | None = None
         red_nodata: float | None = None
 
-        for asset_key in asset_keys:
-            try:
-                # Get the asset href
-                asset_href = signed_item.assets[asset_key].href
-                logger.info(f"Downloading band {asset_key} from {asset_href[:80]}...")
+        def read_band(asset_key: str) -> tuple[str, np.ndarray, Any, Any]:
+            """Fetch one ROI window and reproject it to the target UTM CRS."""
+            asset_href = signed_item.assets[asset_key].href
+            logger.info(
+                "Downloading Sentinel-2 band %s from %s...",
+                asset_key, asset_href[:80],
+            )
+            from rasterio.windows import from_bounds
 
-                import gc
+            with rasterio.open(asset_href) as src:
+                src_crs = src.crs
+                src_transform = src.transform
+                window = from_bounds(
+                    utm_bounds[0], utm_bounds[1],
+                    utm_bounds[2], utm_bounds[3],
+                    src_transform,
+                )
+                data = src.read(1, window=window)
+                out_transform = src.window_transform(window)
+                nodata_val = src.nodata
 
-                # Open the remote COG directly and read only the ROI window.
-                # This uses HTTP range requests, so only the clipped pixels are
-                # transferred (no full-band download).
-                from rasterio.windows import from_bounds
+            if str(src_crs) != out_crs:
+                from rasterio.warp import (
+                    Resampling,
+                    calculate_default_transform,
+                    reproject,
+                )
+                dst_transform, dst_width, dst_height = calculate_default_transform(
+                    src_crs, out_crs,
+                    data.shape[1], data.shape[0],
+                    utm_bounds[0], utm_bounds[1],
+                    utm_bounds[2], utm_bounds[3],
+                )
+                dst_data = np.zeros((dst_height, dst_width), dtype=data.dtype)
+                reproject(
+                    source=data, destination=dst_data,
+                    src_transform=out_transform, src_crs=src_crs,
+                    dst_transform=dst_transform, dst_crs=out_crs,
+                    resampling=Resampling.bilinear,
+                )
+                data = dst_data
+                out_transform = dst_transform
 
-                with rasterio.open(asset_href) as src:
-                    src_crs = src.crs
-                    src_transform = src.transform
+            return asset_key, data, out_transform, nodata_val
 
-                    window = from_bounds(
-                        utm_bounds[0], utm_bounds[1],
-                        utm_bounds[2], utm_bounds[3],
-                        src_transform,
+        worker_count = min(self.download_workers, len(asset_keys))
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = {
+                executor.submit(read_band, asset_key): asset_key
+                for asset_key in asset_keys
+            }
+            for future in as_completed(futures):
+                asset_key = futures[future]
+                try:
+                    _, data, out_transform, nodata_val = future.result()
+                    internal_name = asset_to_internal.get(asset_key, asset_key)
+                    grid["nodata"][internal_name] = nodata_val
+                    # Keep the red-band grid as the scene reference grid when
+                    # available; otherwise use the first successfully read band.
+                    if grid["transform"] is None or internal_name == "red":
+                        grid["transform"] = out_transform
+
+                    if settings.output_format == "zarr":
+                        arrays[internal_name] = data
+                        logger.info("Buffered Sentinel-2 band %s for Zarr", internal_name)
+                    else:
+                        out_path = create_geotiff(
+                            output_dir / f"{internal_name}.tif", data,
+                            crs=out_crs, transform=out_transform,
+                            nodata=nodata_val, settings=settings,
+                        )
+                        downloaded_files[internal_name] = out_path
+                        logger.info(
+                            "Saved Sentinel-2 band %s -> %s",
+                            internal_name, out_path,
+                        )
+
+                    # Explicit None check: NumPy arrays cannot be used as
+                    # booleans. Always prefer red for coverage validation,
+                    # regardless of which concurrent task finishes first.
+                    if internal_name == "red" or red_data is None:
+                        red_data, red_nodata = data, nodata_val
+                    del data
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to download Sentinel-2 band %s: %s",
+                        asset_key, exc,
                     )
-
-                    data = src.read(1, window=window)
-                    out_transform = src.window_transform(window)
-                    nodata_val = src.nodata
-
-                gc.collect()
-
-                # Reproject if needed
-                out_crs = f"EPSG:{utm_epsg}"
-                if str(src_crs) != out_crs:
-                    from rasterio.warp import (
-                        Resampling,
-                        calculate_default_transform,
-                        reproject,
-                    )
-                    dst_transform, dst_width, dst_height = calculate_default_transform(
-                        src_crs, out_crs,
-                        data.shape[1], data.shape[0],
-                        utm_bounds[0], utm_bounds[1], utm_bounds[2], utm_bounds[3]
-                    )
-                    dst_data = np.zeros((dst_height, dst_width), dtype=data.dtype)
-                    reproject(
-                        source=data, destination=dst_data,
-                        src_transform=out_transform, src_crs=src_crs,
-                        dst_transform=dst_transform, dst_crs=out_crs,
-                        resampling=Resampling.bilinear
-                    )
-                    data = dst_data
-                    out_transform = dst_transform
-
-                internal_name = asset_to_internal.get(asset_key, asset_key)
-                grid["transform"] = out_transform
-                grid["nodata"][internal_name] = nodata_val
-                if settings.output_format == "zarr":
-                    arrays[internal_name] = data
-                    logger.info(f"Buffered Sentinel-2 band {internal_name} for Zarr")
-                else:
-                    out_path = create_geotiff(
-                        output_dir / f"{internal_name}.tif", data,
-                        crs=out_crs, transform=out_transform,
-                        nodata=nodata_val, settings=settings,
-                    )
-                    downloaded_files[internal_name] = out_path
-                    logger.info(f"Saved Sentinel-2 band {internal_name} -> {out_path}")
-                if internal_name == "red" or not red_data:
-                    red_data, red_nodata = data, nodata_val
-
-                del data
-                gc.collect()
-
-            except Exception as e:
-                logger.warning(f"Failed to download band {asset_key}: {e}")
-                continue
 
         if not downloaded_files and not arrays:
             raise DownloadError(f"No bands could be downloaded for {item.id}")

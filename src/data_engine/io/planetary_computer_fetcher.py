@@ -1314,7 +1314,9 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
                 for asset_key in asset_keys
             }
             for future in as_completed(futures):
-                asset_key = futures[future]
+                # Drop the mapping reference as soon as a completed result is
+                # consumed, so its potentially large NumPy array can be freed.
+                asset_key = futures.pop(future)
                 try:
                     _, data, out_transform, nodata_val = future.result()
                     internal_name = asset_to_internal.get(asset_key, asset_key)

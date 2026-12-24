@@ -1379,6 +1379,14 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
         sensor = item.properties.get('instruments', ['MSI'])[0] if item.properties.get('instruments') else 'MSI'
         sun_elev = item.properties.get("view:sun_elevation")
         sun_az = item.properties.get("view:sun_azimuth")
+        # Sentinel-2 STAC items carry scene-mean angles under s2:* instead of
+        # the Landsat view:* keys; derive elevation from the mean zenith.
+        if sun_elev is None:
+            mean_zenith = item.properties.get("s2:mean_solar_zenith")
+            if mean_zenith is not None:
+                sun_elev = 90.0 - float(mean_zenith)
+        if sun_az is None:
+            sun_az = item.properties.get("s2:mean_solar_azimuth")
 
         mtl_data = {
             "item_id": scene_id,

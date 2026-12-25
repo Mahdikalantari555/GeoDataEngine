@@ -142,8 +142,8 @@ def test_metadata_scene_backfill_does_not_invoke_raster_download(tmp_path):
 
     assert len(results) == 1
     assert results[0]["scene_id"] == item.id
-    assert results[0]["directory"].endswith("sentinel_20240610")
-    download.assert_called_once_with(item, tmp_path / "sentinel_20240610", overwrite=False)
+    assert results[0]["directory"].endswith("sentinel_20240610_39RTQ")
+    download.assert_called_once_with(item, tmp_path / "sentinel_20240610_39RTQ", overwrite=False)
 
 
 def test_metadata_scene_backfill_rejects_unmatched_selected_ids(tmp_path):

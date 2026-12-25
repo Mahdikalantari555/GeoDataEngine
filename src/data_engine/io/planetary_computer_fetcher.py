@@ -1516,12 +1516,18 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
                      if part.startswith("T") and len(part) == 6),
                     None,
                 )
-            candidates = sorted(root.glob(f"sentinel_{date}*"))
+            candidates = sorted(
+                path for path in root.glob(f"sentinel_{date}*") if path.is_dir()
+            )
             matching = [path for path in candidates if tile and tile in path.name]
             if len(matching) == 1:
                 scene_dir = matching[0]
-            elif len(candidates) == 1:
-                # Reuse an existing date-only scene folder when unambiguous.
+            elif len(candidates) == 1 and (
+                not tile
+                or candidates[0].name == f"sentinel_{date}"
+                or tile in candidates[0].name
+            ):
+                # Reuse an existing date-only or matching tile folder when unambiguous.
                 scene_dir = candidates[0]
             else:
                 scene_dir = root / f"sentinel_{date}_{tile or item.id}"

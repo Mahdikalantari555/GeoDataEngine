@@ -136,6 +136,36 @@ Benchmarks on the `sample/sample.geojson` ROI: GeoTIFF ZSTD+predictor is
 exact round-trips. See
 `openspec/changes/add-lossless-download-compression/benchmark.md`.
 
+## Sentinel-2 original XML metadata
+
+To backfill the original ESA product and tile metadata from Microsoft Planetary
+Computer without downloading any imagery, use the Sentinel-2 metadata-only API:
+
+```python
+from data_engine.io import SentinelPlanetaryComputerFetcher
+
+fetcher = SentinelPlanetaryComputerFetcher(max_cloud_cover=100)
+results = fetcher.download_metadata_for_scenes(
+    roi_geometry,                         # GeoJSON or Shapely geometry
+    ("2020-01-01", "2025-12-31"),
+    "existing_sentinel_scenes/",
+    selected_ids=scene_item_ids,           # optional exact STAC item IDs
+)
+
+# Each scene gets metadata/MTD_MSIL2A.xml and metadata/MTD_TL.xml.
+# Existing valid XML is reused; missing or invalid XML is downloaded again.
+```
+
+The method requests only the STAC `product-metadata` and
+`granule-metadata` assets. It does not open or download image-band assets.
+For a single item, call `download_metadata_for_item(item, scene_directory)`.
+
+The live MPC integration test can be run with:
+
+```bash
+RUN_MPC_NETWORK_TESTS=1 pytest -q -m network tests/test_sentinel2_metadata.py
+```
+
 ## Desktop GUI
 
 `app/` provides a Tkinter desktop app for users who do not want a terminal:

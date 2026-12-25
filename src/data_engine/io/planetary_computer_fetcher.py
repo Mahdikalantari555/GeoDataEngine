@@ -1370,6 +1370,186 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
             red_nodata=red_nodata, arrays=arrays, grid=grid,
         )
 
+    @staticmethod
+    def _validate_sentinel2_xml(content: bytes, asset_key: str) -> None:
+        """Validate an original Sentinel-2 L2A metadata XML document."""
+        import xml.etree.ElementTree as ET
+
+        if not content:
+            raise DownloadError(f"Sentinel-2 {asset_key} asset is empty")
+        try:
+            root = ET.fromstring(content)
+        except ET.ParseError as exc:
+            raise DownloadError(f"Invalid Sentinel-2 {asset_key} XML: {exc}") from exc
+        root_name = root.tag.rsplit("}", 1)[-1]
+        expected = {"product-metadata": "Level-2A_User_Product",
+                    "granule-metadata": "Level-2A_Tile_ID"}[asset_key]
+        if expected not in root_name:
+            raise DownloadError(
+                f"Unexpected root element for {asset_key}: {root_name!r}; expected {expected!r}"
+            )
+
+    @staticmethod
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=1, max=8),
+        retry=retry_if_exception_type(requests.RequestException),
+        reraise=True,
+    )
+    def _request_sentinel2_metadata_xml(href: str) -> bytes:
+        """Fetch one XML asset with bounded retries for transient HTTP errors."""
+        response = requests.get(href, timeout=(15, 90))
+        response.raise_for_status()
+        return response.content
+
+    def download_metadata_for_item(
+        self, item, output_dir: str | Path, *, overwrite: bool = False
+    ) -> dict[str, Path]:
+        """Download only the original product and tile XML assets for one item.
+
+        Files are stored in ``<scene_dir>/metadata/``. Existing valid files are
+        reused; invalid or missing files are downloaded again. No raster asset
+        is accessed by this method.
+        """
+        try:
+            import planetary_computer
+            signed_item = planetary_computer.sign(item)
+        except Exception as exc:
+            raise AuthenticationError(
+                f"MPC authentication failed for Sentinel-2 item {item.id}: {exc}"
+            ) from exc
+
+        required = {
+            "product-metadata": "MTD_MSIL2A.xml",
+            "granule-metadata": "MTD_TL.xml",
+        }
+        missing = [key for key in required if key not in signed_item.assets]
+        if missing:
+            raise DownloadError(
+                f"Sentinel-2 item {item.id} is missing metadata assets {missing}; "
+                f"available assets: {list(signed_item.assets)}"
+            )
+
+        metadata_dir = Path(output_dir) / "metadata"
+        metadata_dir.mkdir(parents=True, exist_ok=True)
+        files: dict[str, Path] = {}
+        for asset_key, filename in required.items():
+            destination = metadata_dir / filename
+            if destination.is_file() and not overwrite:
+                try:
+                    self._validate_sentinel2_xml(destination.read_bytes(), asset_key)
+                    files[asset_key] = destination
+                    continue
+                except (OSError, DownloadError):
+                    logger.warning("Replacing invalid Sentinel-2 metadata file %s", destination)
+
+            try:
+                content = self._request_sentinel2_metadata_xml(
+                    signed_item.assets[asset_key].href
+                )
+            except requests.RequestException as exc:
+                raise DownloadError(
+                    f"Failed to download Sentinel-2 {asset_key} for {item.id}: {exc}"
+                ) from exc
+            self._validate_sentinel2_xml(content, asset_key)
+            temporary = destination.with_name(destination.name + ".part")
+            try:
+                temporary.write_bytes(content)
+                temporary.replace(destination)
+            finally:
+                temporary.unlink(missing_ok=True)
+            files[asset_key] = destination
+            logger.info("Downloaded Sentinel-2 %s -> %s", asset_key, destination)
+        return files
+
+    def download_metadata_for_scenes(
+        self, roi_geometry: dict | BaseGeometry,
+        date_range: tuple[str | datetime, str | datetime],
+        output_dir: str | Path, *, selected_ids: list[str] | None = None,
+        max_cloud_cover: float | None = None, overwrite: bool = False
+    ) -> list[dict[str, Any]]:
+        """Search scenes and backfill XML metadata without downloading imagery.
+
+        ``selected_ids`` is useful for metadata-only backfills of an existing
+        scene collection. Any failed scene raises DownloadError after attempts
+        so callers cannot mistake a partial batch for a complete one.
+        """
+        geometry = self._normalize_geometry(roi_geometry)
+        bbox = list(geometry.bounds)
+        start_date, end_date = self._normalize_dates(date_range)
+        previous_limit = self.max_cloud_cover
+        if max_cloud_cover is not None:
+            if not 0 <= float(max_cloud_cover) <= 100:
+                raise ValueError("max_cloud_cover must be between 0 and 100")
+            self.max_cloud_cover = float(max_cloud_cover)
+        try:
+            items = self._search_scenes_by_bbox(bbox, start_date, end_date, min_cloud_cover=0.0)
+        finally:
+            self.max_cloud_cover = previous_limit
+
+        if selected_ids is not None:
+            wanted = {str(value) for value in selected_ids}
+            items = [item for item in items if str(item.id) in wanted]
+            found = {str(item.id) for item in items}
+            missing = sorted(wanted - found)
+            if missing:
+                raise NoSceneFoundError(
+                    f"{len(missing)} selected item(s) were not found: {missing[:10]}"
+                )
+
+        root = Path(output_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        results: list[dict[str, Any]] = []
+        failures: list[str] = []
+        for item in sorted(
+            items, key=lambda value: value.datetime.isoformat() if value.datetime else ""
+        ):
+            if max_cloud_cover is not None:
+                cloud = item.properties.get("eo:cloud_cover", item.properties.get("cloud_cover", 100.0))
+                if cloud is not None and float(cloud) > float(max_cloud_cover):
+                    continue
+            date = item.datetime.strftime("%Y%m%d") if item.datetime else "unknown"
+            tile = item.properties.get("mgrs:grid_code")
+            if not tile:
+                tile = next(
+                    (part[1:] for part in str(item.id).split("_")
+                     if part.startswith("T") and len(part) == 6),
+                    None,
+                )
+            candidates = sorted(
+                path for path in root.glob(f"sentinel_{date}*") if path.is_dir()
+            )
+            matching = [path for path in candidates if tile and tile in path.name]
+            if len(matching) == 1:
+                scene_dir = matching[0]
+            elif len(candidates) == 1 and (
+                not tile
+                or candidates[0].name == f"sentinel_{date}"
+                or tile in candidates[0].name
+            ):
+                # Reuse an existing date-only or matching tile folder when unambiguous.
+                scene_dir = candidates[0]
+            else:
+                scene_dir = root / f"sentinel_{date}_{tile or item.id}"
+            try:
+                files = self.download_metadata_for_item(item, scene_dir, overwrite=overwrite)
+            except (DownloadError, AuthenticationError) as exc:
+                failures.append(f"{item.id}: {exc}")
+                logger.error("Sentinel-2 metadata download failed: %s", failures[-1])
+                continue
+            results.append({
+                "scene_id": item.id,
+                "date": item.datetime.strftime("%Y-%m-%d") if item.datetime else "",
+                "directory": str(scene_dir), "metadata_files": files,
+            })
+        if failures:
+            raise DownloadError(
+                f"Metadata download failed for {len(failures)} of {len(items)} scene(s): "
+                + "; ".join(failures[:5])
+            )
+        if not results:
+            raise NoSceneFoundError("No matching Sentinel-2 scenes were found")
+        return results
     def _create_mtl_metadata(self, item, output_dir: Path) -> Path:
         """Create an MTL.json from Sentinel-2 STAC properties."""
         scene_id = item.id

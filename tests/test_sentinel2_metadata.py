@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 import pytest
 from shapely.geometry import box
 
-from data_engine.io.errors import DownloadError
+from data_engine.io.errors import DownloadError, NoSceneFoundError
 from data_engine.io.planetary_computer_fetcher import SentinelPlanetaryComputerFetcher
 
 
@@ -149,7 +149,7 @@ def test_metadata_scene_backfill_does_not_invoke_raster_download(tmp_path):
 def test_metadata_scene_backfill_rejects_unmatched_selected_ids(tmp_path):
     fetcher = SentinelPlanetaryComputerFetcher()
     with patch.object(fetcher, "_search_scenes_by_bbox", return_value=[]):
-        with pytest.raises(Exception, match="selected item"):
+        with pytest.raises(NoSceneFoundError, match="selected item"):
             fetcher.download_metadata_for_scenes(
                 box(48.20, 30.96, 48.28, 31.05),
                 ("2024-06-01", "2024-06-30"),

@@ -1509,7 +1509,22 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
                 if cloud is not None and float(cloud) > float(max_cloud_cover):
                     continue
             date = item.datetime.strftime("%Y%m%d") if item.datetime else "unknown"
-            scene_dir = root / f"sentinel_{date}"
+            tile = item.properties.get("mgrs:grid_code")
+            if not tile:
+                tile = next(
+                    (part[1:] for part in str(item.id).split("_")
+                     if part.startswith("T") and len(part) == 6),
+                    None,
+                )
+            candidates = sorted(root.glob(f"sentinel_{date}*"))
+            matching = [path for path in candidates if tile and tile in path.name]
+            if len(matching) == 1:
+                scene_dir = matching[0]
+            elif len(candidates) == 1:
+                # Reuse an existing date-only scene folder when unambiguous.
+                scene_dir = candidates[0]
+            else:
+                scene_dir = root / f"sentinel_{date}_{tile or item.id}"
             try:
                 files = self.download_metadata_for_item(item, scene_dir, overwrite=overwrite)
             except (DownloadError, AuthenticationError) as exc:

@@ -86,7 +86,7 @@ def test_redownloads_invalid_existing_xml(mock_get, mock_sign, tmp_path):
 
     SentinelPlanetaryComputerFetcher().download_metadata_for_item(item, tmp_path)
 
-    mock_get.assert_called_once()
+    assert mock_get.call_count == 3  # bounded retry for transient HTTP errors
     assert (metadata / "MTD_MSIL2A.xml").read_bytes() == PRODUCT_XML
     assert not list(metadata.glob("*.part"))
 
@@ -119,6 +119,43 @@ def test_xml_validator_rejects_wrong_root():
         SentinelPlanetaryComputerFetcher._validate_sentinel2_xml(
             b"<not-metadata/>", "product-metadata"
         )
+
+
+def test_metadata_scene_backfill_does_not_invoke_raster_download(tmp_path):
+    fetcher = SentinelPlanetaryComputerFetcher()
+    item = make_item()
+    item.datetime = datetime(2024, 6, 10)
+    item.properties = {"eo:cloud_cover": 12.0}
+    expected = {
+        "product-metadata": tmp_path / "MTD_MSIL2A.xml",
+        "granule-metadata": tmp_path / "MTD_TL.xml",
+    }
+    with patch.object(fetcher, "_search_scenes_by_bbox", return_value=[item]), patch.object(
+        fetcher, "download_metadata_for_item", return_value=expected
+    ) as download:
+        results = fetcher.download_metadata_for_scenes(
+            box(48.20, 30.96, 48.28, 31.05),
+            ("2024-06-01", "2024-06-30"),
+            tmp_path,
+            selected_ids=[item.id],
+        )
+
+    assert len(results) == 1
+    assert results[0]["scene_id"] == item.id
+    assert results[0]["directory"].endswith("sentinel_20240610")
+    download.assert_called_once_with(item, tmp_path / "sentinel_20240610", overwrite=False)
+
+
+def test_metadata_scene_backfill_rejects_unmatched_selected_ids(tmp_path):
+    fetcher = SentinelPlanetaryComputerFetcher()
+    with patch.object(fetcher, "_search_scenes_by_bbox", return_value=[]):
+        with pytest.raises(Exception, match="selected item"):
+            fetcher.download_metadata_for_scenes(
+                box(48.20, 30.96, 48.28, 31.05),
+                ("2024-06-01", "2024-06-30"),
+                tmp_path,
+                selected_ids=["missing-scene"],
+            )
 
 
 @pytest.mark.network

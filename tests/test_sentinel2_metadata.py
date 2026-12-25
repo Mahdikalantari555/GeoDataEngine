@@ -86,7 +86,7 @@ def test_redownloads_invalid_existing_xml(mock_get, mock_sign, tmp_path):
 
     SentinelPlanetaryComputerFetcher().download_metadata_for_item(item, tmp_path)
 
-    assert mock_get.call_count == 3  # bounded retry for transient HTTP errors
+    mock_get.assert_called_once()
     assert (metadata / "MTD_MSIL2A.xml").read_bytes() == PRODUCT_XML
     assert not list(metadata.glob("*.part"))
 
@@ -112,6 +112,7 @@ def test_http_error_is_reported_as_download_error(mock_get, mock_sign, tmp_path)
 
     with pytest.raises(DownloadError, match="Failed to download Sentinel-2 product-metadata"):
         SentinelPlanetaryComputerFetcher().download_metadata_for_item(item, tmp_path)
+    assert mock_get.call_count == 3  # bounded retry for transient HTTP errors
 
 
 def test_xml_validator_rejects_wrong_root():

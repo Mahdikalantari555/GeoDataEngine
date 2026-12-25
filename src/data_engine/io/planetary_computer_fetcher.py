@@ -1389,6 +1389,19 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
                 f"Unexpected root element for {asset_key}: {root_name!r}; expected {expected!r}"
             )
 
+    @staticmethod
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=1, max=8),
+        retry=retry_if_exception_type(requests.RequestException),
+        reraise=True,
+    )
+    def _request_sentinel2_metadata_xml(href: str) -> bytes:
+        """Fetch one XML asset with bounded retries for transient HTTP errors."""
+        response = requests.get(href, timeout=(15, 90))
+        response.raise_for_status()
+        return response.content
+
     def download_metadata_for_item(
         self, item, output_dir: str | Path, *, overwrite: bool = False
     ) -> dict[str, Path]:
@@ -1431,9 +1444,9 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
                     logger.warning("Replacing invalid Sentinel-2 metadata file %s", destination)
 
             try:
-                response = requests.get(signed_item.assets[asset_key].href, timeout=(15, 90))
-                response.raise_for_status()
-                content = response.content
+                content = self._request_sentinel2_metadata_xml(
+                    signed_item.assets[asset_key].href
+                )
             except requests.RequestException as exc:
                 raise DownloadError(
                     f"Failed to download Sentinel-2 {asset_key} for {item.id}: {exc}"
@@ -1488,7 +1501,9 @@ class SentinelPlanetaryComputerFetcher(PlanetaryComputerLandsatFetcher):
         root.mkdir(parents=True, exist_ok=True)
         results: list[dict[str, Any]] = []
         failures: list[str] = []
-        for item in sorted(items, key=lambda value: value.datetime or datetime.min):
+        for item in sorted(
+            items, key=lambda value: value.datetime.isoformat() if value.datetime else ""
+        ):
             if max_cloud_cover is not None:
                 cloud = item.properties.get("eo:cloud_cover", item.properties.get("cloud_cover", 100.0))
                 if cloud is not None and float(cloud) > float(max_cloud_cover):

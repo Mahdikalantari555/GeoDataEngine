@@ -1,13 +1,12 @@
 """Unit and opt-in live tests for Sentinel-2 original XML metadata downloads."""
 
 from datetime import datetime
-from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
 from shapely.geometry import box
 
-from data_engine.io.errors import AuthenticationError, DownloadError
+from data_engine.io.errors import DownloadError
 from data_engine.io.planetary_computer_fetcher import SentinelPlanetaryComputerFetcher
 
 
